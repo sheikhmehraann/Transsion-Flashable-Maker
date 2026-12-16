@@ -24,7 +24,6 @@ pub struct LpExtent {
 
 #[derive(Clone, Debug)]
 pub struct LpPartition {
-    pub name: String,
     pub base_name: String,
     pub extents: Vec<LpExtent>,
     pub size_bytes: u64,
@@ -188,7 +187,6 @@ fn parse_metadata_slot(view: &SparseView, slot_offset: u64, max_size: u64) -> Op
             .unwrap_or(&name)
             .to_string();
         partitions.push(LpPartition {
-            name,
             base_name,
             extents,
             size_bytes,

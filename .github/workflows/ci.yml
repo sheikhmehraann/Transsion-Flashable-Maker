@@ -1,0 +1,263 @@
+name: CI
+
+on:
+  push:
+    branches: [master, main]
+    paths:
+      - 'Cargo.toml'
+      - 'crates/**'
+      - 'assets/META-INF/bin/**'
+      - '.github/workflows/ci.yml'
+  workflow_dispatch:
+    inputs:
+      commit_binaries:
+        description: Commit freshly compiled static binaries
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-test:
+    name: Build, Test, and Verify ARM64 Flasher
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install QEMU and Zig cross-compiler
+        run: |
+          set -euo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends qemu-user || \
+            sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          python3 -m pip install --quiet --break-system-packages ziglang
+
+          sudo tee /usr/local/bin/zig-cc-x64 >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --target=*) shift ;;
+              -target) shift 2 ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec python3 -m ziglang cc -target x86_64-linux-musl "${args[@]}"
+          EOF
+          sudo tee /usr/local/bin/zig-cc-arm64 >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          args=()
+          while [[ $# -gt 0 ]]; do
+            case "$1" in
+              --target=*) shift ;;
+              -target) shift 2 ;;
+              -Wl,--fix-cortex-a53-843419) shift ;;
+              *) args+=("$1"); shift ;;
+            esac
+          done
+          exec python3 -m ziglang cc -target aarch64-linux-musl "${args[@]}"
+          EOF
+          sudo tee /usr/local/bin/zig-ar >/dev/null <<'EOF'
+          #!/usr/bin/env bash
+          exec python3 -m ziglang ar "$@"
+          EOF
+          sudo chmod 0755 /usr/local/bin/zig-cc-x64 /usr/local/bin/zig-cc-arm64 /usr/local/bin/zig-ar
+
+      - name: Run workspace tests
+        run: cargo test --workspace --jobs "$(nproc)" -- --nocapture
+
+      - name: Compile static musl binaries (full CPU)
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          export CARGO_BUILD_JOBS="$(nproc)"
+          export RUSTFLAGS="-C target-feature=+crt-static -C link-self-contained=yes -C linker=rust-lld -C linker-flavor=ld.lld --remap-path-prefix=${HOME}=/build"
+
+          CC_aarch64_unknown_linux_musl=zig-cc-arm64 AR_aarch64_unknown_linux_musl=zig-ar \
+            cargo build --release -p tfm-flasher --target aarch64-unknown-linux-musl
+          CC_x86_64_unknown_linux_musl=zig-cc-x64 AR_x86_64_unknown_linux_musl=zig-ar \
+            cargo build --release -p transsion-maker --target x86_64-unknown-linux-musl
+
+          mkdir -p bin assets/META-INF/com/google/android
+          cp -f target/aarch64-unknown-linux-musl/release/update-binary assets/META-INF/com/google/android/update-binary
+          cp -f target/x86_64-unknown-linux-musl/release/transsion-maker bin/transsion-maker
+          chmod 0755 bin/transsion-maker assets/META-INF/com/google/android/update-binary
+          file bin/transsion-maker assets/META-INF/com/google/android/update-binary
+          ./bin/transsion-maker --version
+
+      - name: Deep E2E verification (LP super merge + inspect + pack + QEMU ARM64)
+        run: |
+          set -euo pipefail
+          WORK="/tmp/tfm_e2e"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/stock/India" "$WORK/staged" "$WORK/out_zst" "$WORK/out_zip" "$WORK/exec_out"
+
+          python3 - "$WORK" <<'PY'
+          import hashlib, pathlib, struct, sys
+
+          def make_super(system_byte, tr_prod_byte):
+              raw = bytearray(2 * 1024 * 1024)
+              geom = bytearray(52)
+              struct.pack_into("<II", geom, 0, 0x616C4467, 52)
+              struct.pack_into("<III", geom, 40, 65536, 2, 1)
+              geom[8:40] = hashlib.sha256(geom).digest()
+              raw[4096:4096+52] = geom
+
+              tables = bytearray()
+              def add_part(name, first_ext, num_exts):
+                  nb = name.encode().ljust(36, b"\x00")
+                  tables.extend(nb)
+                  tables.extend(struct.pack("<IIII", 1, first_ext, num_exts, 0))
+              add_part("system_a", 0, 1)
+              add_part("tr_product_a", 1, 1)
+              exts_off = len(tables)
+              tables.extend(struct.pack("<QIQI", 8, 0, 2048, 0))
+              tables.extend(struct.pack("<QIQI", 8, 0, 2056, 0))
+
+              hdr = bytearray(256)
+              struct.pack_into("<IHHI", hdr, 0, 0x414C5030, 10, 0, 256)
+              struct.pack_into("<I", hdr, 44, len(tables))
+              hdr[48:80] = hashlib.sha256(tables).digest()
+              struct.pack_into("<III", hdr, 80, 0, 2, 52)
+              struct.pack_into("<III", hdr, 92, exts_off, 2, 24)
+              hdr[12:44] = hashlib.sha256(hdr).digest()
+              raw[12288:12288+256] = hdr
+              raw[12288+256:12288+256+len(tables)] = tables
+
+              if system_byte:
+                  raw[2048*512:2048*512+4096] = bytes([system_byte]) * 4096
+              if tr_prod_byte:
+                  raw[2056*512:2056*512+4096] = bytes([tr_prod_byte]) * 4096
+
+              blk = 4096
+              blks = len(raw) // blk
+              sp = bytearray()
+              sp += struct.pack("<IHHHHIIII", 0xED26FF3A, 1, 0, 28, 12, blk, blks, 1, 0)
+              sp += struct.pack("<HHII", 0xCAC1, 0, blks, 12 + len(raw)) + raw
+              return bytes(sp)
+
+          work = pathlib.Path(sys.argv[1])
+          base = work / "stock"
+          reg = base / "India"
+          (base / "super.img").write_bytes(make_super(0xAA, 0x11))
+          (reg / "super.img").write_bytes(make_super(0x00, 0x22))
+          (base / "boot.img").write_bytes(b"ANDROID!" + b"\x10" * 4088)
+          (base / "vbmeta.img").write_bytes(b"AVB0" + b"\x01" * 4092)
+          (reg / "vbmeta.img").write_bytes(b"AVB0" + b"\x02" * 4092)
+          (base / "logo.bin").write_bytes(b"\x88\x16\x88\x58" + b"\x33" * 4092)
+          (base / "userdata.img").write_bytes(b"\x99" * 4096)
+          PY
+
+          ./bin/transsion-maker inspect "$WORK/stock" --report "$WORK/report.md"
+          grep -q "SKIP_STUB_KEEP_BASE" "$WORK/report.md"
+          grep -q "OVERRIDE_BASE" "$WORK/report.md"
+
+          ./bin/transsion-maker merge "$WORK/stock" "$WORK/staged" --region IN
+          ./bin/transsion-maker build \
+            --stage-dir "$WORK/staged" \
+            --output "$WORK/out_zst" \
+            --device "Infinix GT 20 Pro" \
+            --codename "X6871" \
+            --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 \
+            --zip-level 0
+
+          ./bin/transsion-maker build \
+            --stage-dir "$WORK/staged" \
+            --output "$WORK/out_zip" \
+            --device "Infinix GT 20 Pro" \
+            --codename "X6871" \
+            --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 0 \
+            --zip-level 6
+
+          ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          test -f "$ZST_ZIP"
+          test -f "$ZIP_ZIP"
+
+          python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" <<'PY'
+          import os, pathlib, shutil, subprocess, sys, zipfile
+          work = pathlib.Path(sys.argv[1])
+          zst_zip = pathlib.Path(sys.argv[2])
+          zip_zip = pathlib.Path(sys.argv[3])
+          out_dir = work / "exec_out"
+          qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
+          assert qemu, "qemu-aarch64 not found"
+
+          with zipfile.ZipFile(zst_zip) as z:
+              names = z.namelist()
+              assert not any(n.startswith(("firmware/", "images/")) for n in names)
+              assert "boot.img.zst" in names and "vbmeta.img.zst" in names and "logo.img.zst" in names
+              assert "system.img.zst" in names and "tr_product.img.zst" in names
+              script_txt = z.read("META-INF/com/google/android/updater-script").decode()
+              assert "/dev/block/by-name/boot_a" in script_txt and "/dev/block/by-name/boot_b" in script_txt
+              assert "/dev/block/by-name/vbmeta_a" in script_txt and "/dev/block/by-name/vbmeta_b" in script_txt
+              sys_zst = z.read("system.img.zst")
+              trp_zst = z.read("tr_product.img.zst")
+              vb_zst = z.read("vbmeta.img.zst")
+
+          with zipfile.ZipFile(zip_zip) as z:
+              info = z.getinfo("boot.img")
+              assert info.compress_type == zipfile.ZIP_DEFLATED
+              assert info.compress_size < info.file_size
+
+          pkg = work / "qemu_tfm.zip"
+          script = f"""
+          ui_print "TFM QEMU ARM64 start"
+          package_flash_partition "0" "system.img.zst" "{out_dir}/system.img"
+          package_flash_partition "0" "tr_product.img.zst" "{out_dir}/tr_product.img"
+          package_flash_partition "0" "vbmeta.img.zst" "{out_dir}/vbmeta.img"
+          sync
+          ui_print "TFM QEMU ARM64 OK"
+          """.strip() + "\n"
+          with zipfile.ZipFile(pkg, "w", zipfile.ZIP_STORED) as z:
+              z.writestr("META-INF/com/google/android/updater-script", script)
+              z.writestr("system.img.zst", sys_zst)
+              z.writestr("tr_product.img.zst", trp_zst)
+              z.writestr("vbmeta.img.zst", vb_zst)
+
+          r_fd, w_fd = os.pipe()
+          os.set_inheritable(w_fd, True)
+          proc = subprocess.Popen(
+              [qemu, "assets/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
+              pass_fds=(w_fd,),
+              stdout=subprocess.PIPE,
+              stderr=subprocess.PIPE,
+              text=True,
+          )
+          os.close(w_fd)
+          ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
+          _, stderr = proc.communicate(timeout=60)
+          print(ui_out)
+          if stderr:
+              print("STDERR:", stderr)
+          assert proc.returncode == 0
+          assert "TFM QEMU ARM64 OK" in ui_out
+          # Verify base system.img survived regional zero-stub, while regional tr_product and vbmeta won
+          assert (out_dir / "system.img").read_bytes() == b"\xAA" * 4096
+          assert (out_dir / "tr_product.img").read_bytes() == b"\x22" * 4096
+          assert (out_dir / "vbmeta.img").read_bytes() == b"AVB0" + b"\x02" * 4092
+          print("ALL TRANSSION-MAKER E2E CHECKS PASSED")
+          PY
+
+      - name: Commit compiled static binaries
+        if: github.event_name == 'push' || inputs.commit_binaries == true
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.lock bin/transsion-maker assets/META-INF/com/google/android/update-binary
+          if git diff --cached --quiet; then
+            echo "Binaries already up to date."
+          else
+            git commit -m "chore: update compiled static Rust binaries"
+            git push
+          fi

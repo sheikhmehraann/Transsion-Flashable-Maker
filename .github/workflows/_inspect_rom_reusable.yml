@@ -1,0 +1,750 @@
+name: Deep ROM Inspector (Reusable)
+
+on:
+  workflow_call:
+    inputs:
+      rom_label:
+        description: 'Human-readable ROM label for the summary report'
+        required: true
+        type: string
+      rom_url:
+        description: 'FRBox / ROM archive URL to download and inspect'
+        required: true
+        type: string
+
+jobs:
+  inspect:
+    name: 🔍 Deep Inspect — ${{ inputs.rom_label }}
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+
+    steps:
+      - name: 📁 Checkout Source Code
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 1
+
+      - name: 🧹 Free Runner Disk Space & Install Tools
+        run: |
+          set -euo pipefail
+          AVAIL_GB="$(df -BG --output=avail . | tail -n 1 | tr -dc '0-9')"
+          if (( AVAIL_GB < 35 )); then
+            sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL /usr/local/share/boost
+          fi
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends p7zip-full aria2 curl jq
+          chmod +x bin/linux/imgkit
+          mkdir -p work/extracted_rom
+          df -h .
+
+      - name: ⚡ Download Stock ROM from FRBox
+        env:
+          ROM_URL: ${{ inputs.rom_url }}
+        run: |
+          set -euo pipefail
+          START_TS="$(date +%s)"
+          FRBOX_META="$(python3 - <<'PY'
+          import json, os, re, sys, urllib.error, urllib.parse, urllib.request
+
+          url = os.environ["ROM_URL"].strip()
+          ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+          parsed = urllib.parse.urlparse(url)
+          m = re.search(r"/disk/s/([a-zA-Z0-9_-]+)", parsed.path)
+          if not m:
+              raise SystemExit(f"Could not extract share_id from URL: {url}")
+          share_id = m.group(1)
+          qs = urllib.parse.parse_qs(parsed.query)
+          share_pwd = (qs.get("pwd") or qs.get("password") or [""])[0]
+          origin = f"{parsed.scheme}://{parsed.netloc}"
+
+          api_ep = None
+          try:
+              req = urllib.request.Request(url, headers={"User-Agent": ua})
+              page_html = urllib.request.urlopen(req, timeout=20).read().decode("utf-8", errors="replace")
+              cfg_m = re.search(r'PDS_CONFIG=JSON\.parse\(decodeURIComponent\("([^"]+)"\)\)', page_html)
+              if cfg_m:
+                  cfg = json.loads(urllib.parse.unquote(cfg_m.group(1)))
+                  api_ep = cfg.get("api_endpoint") or (
+                      f"https://{cfg['domain_id']}.api.aliyunpds.com" if cfg.get("domain_id") else None
+                  )
+          except Exception as e:
+              print(f"[frbox] PDS_CONFIG warning: {e}", file=sys.stderr)
+
+          if not api_ep and "frbox.transsion.com" in parsed.netloc.lower():
+              api_ep = "https://fra315.api.aliyunpds.com"
+          if not api_ep:
+              raise SystemExit("Failed to resolve Alibaba PDS API endpoint")
+
+          def pds_post(path, payload, extra=None):
+              hdrs = {
+                  "User-Agent": ua,
+                  "Content-Type": "application/json",
+                  "Origin": origin,
+                  "Referer": f"{origin}/",
+              }
+              if extra:
+                  hdrs.update(extra)
+              r = urllib.request.Request(
+                  api_ep.rstrip("/") + path,
+                  data=json.dumps(payload).encode("utf-8"),
+                  headers=hdrs,
+                  method="POST",
+              )
+              with urllib.request.urlopen(r, timeout=25) as resp:
+                  return json.loads(resp.read().decode("utf-8", errors="replace"))
+
+          anon = pds_post("/v2/share_link/get_by_anonymous", {"share_id": share_id})
+          tok = pds_post("/v2/share_link/get_share_token", {"share_id": share_id, "share_pwd": share_pwd}).get("share_token")
+          if not tok:
+              raise SystemExit("FRBox get_share_token failed (wrong password or expired share)")
+
+          auth_hdr = {"x-share-token": tok}
+          queue = [("root", "")]
+          visited = set()
+          files = []
+          while queue and len(visited) < 50:
+              pid, prefix = queue.pop(0)
+              if pid in visited:
+                  continue
+              visited.add(pid)
+              marker = ""
+              while True:
+                  body = {"share_id": share_id, "parent_file_id": pid, "limit": 100}
+                  if marker:
+                      body["marker"] = marker
+                  listing = pds_post("/v2/file/list", body, auth_hdr)
+                  for item in listing.get("items", []):
+                      rel = f"{prefix}/{item['name']}" if prefix else item["name"]
+                      if item.get("type") == "folder" and item.get("file_id"):
+                          queue.append((item["file_id"], rel))
+                      elif item.get("type") == "file" and item.get("download_url"):
+                          item["_rel"] = rel
+                          files.append(item)
+                  marker = listing.get("next_marker") or ""
+                  if not marker:
+                      break
+
+          if not files:
+              raise SystemExit("No downloadable files found in FRBox share")
+
+          archive_exts = (".zip", ".7z", ".rar", ".tar", ".gz", ".tgz", ".xz", ".zst")
+          archives = [f for f in files if f.get("name", "").lower().endswith(archive_exts)]
+          target = max(archives or files, key=lambda f: int(f.get("size") or 0))
+          dl_url = target["download_url"]
+
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+
+          try:
+              opener = urllib.request.build_opener(NoRedirect)
+              try:
+                  opener.open(urllib.request.Request(dl_url, headers={"User-Agent": ua, "Referer": f"{origin}/"}), timeout=20)
+              except urllib.error.HTTPError as he:
+                  if he.code in (301, 302, 303, 307, 308) and he.headers.get("Location"):
+                      dl_url = he.headers["Location"]
+          except Exception as e:
+              print(f"[frbox] redirect pre-resolution warning: {e}", file=sys.stderr)
+
+          print(json.dumps({
+              "share_name": anon.get("share_name", ""),
+              "expiration": anon.get("expiration", ""),
+              "share_files": [{"path": f["_rel"], "size": int(f.get("size") or 0)} for f in files],
+              "name": target.get("name", "rom.zip"),
+              "size": int(target.get("size") or 0),
+              "url": dl_url,
+              "origin": origin,
+          }))
+          PY
+          )"
+          printf '%s' "$FRBOX_META" > work/frbox_meta.json
+          DL_NAME="$(jq -r '.name' work/frbox_meta.json)"
+          DL_SIZE="$(jq -r '.size' work/frbox_meta.json)"
+          DL_URL="$(jq -r '.url' work/frbox_meta.json)"
+          DL_ORIGIN="$(jq -r '.origin' work/frbox_meta.json)"
+          UA="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+          echo "[download] ${DL_NAME} (${DL_SIZE} bytes)..."
+          aria2c \
+            --console-log-level=warn \
+            --summary-interval=10 \
+            -x 16 -s 16 -j 16 -k 4M \
+            --min-split-size=4M \
+            --file-allocation=none \
+            --disable-ipv6=true \
+            --connect-timeout=30 \
+            --timeout=60 \
+            --max-tries=5 \
+            --retry-wait=3 \
+            --allow-overwrite=true \
+            --auto-file-renaming=false \
+            -U "$UA" \
+            --header="Referer: ${DL_ORIGIN}/" \
+            -d work \
+            -o stock_rom_archive \
+            "$DL_URL" \
+          || curl -fSL --http1.1 --tcp-nodelay --connect-timeout 30 --retry 5 --retry-delay 3 \
+            -A "$UA" \
+            -H "Referer: ${DL_ORIGIN}/" \
+            -o work/stock_rom_archive "$DL_URL"
+
+          ELAPSED="$(( $(date +%s) - START_TS ))"
+          echo "$ELAPSED" > work/download_seconds.txt
+          ls -lh work/stock_rom_archive
+
+      - name: 🔓 Extract Stock ROM
+        run: |
+          set -euo pipefail
+          START_TS="$(date +%s)"
+          7z x "work/stock_rom_archive" -owork/extracted_rom -y -mmt=16 -aoa
+          rm -f "work/stock_rom_archive"
+
+          if ! find work/extracted_rom -maxdepth 4 -type f -name "*.img" -print -quit | grep -q .; then
+            INNER="$(find work/extracted_rom -maxdepth 2 -type f \( -iname "*.zip" -o -iname "*.7z" -o -iname "*.rar" -o -iname "*.tar*" \) | head -n 1 || true)"
+            if [[ -n "$INNER" ]]; then
+              echo "[extract] Extracting nested archive: $INNER"
+              7z x "$INNER" -owork/extracted_rom -y -mmt=16 -aoa
+              rm -f "$INNER"
+            fi
+          fi
+          echo "$(( $(date +%s) - START_TS ))" > work/extract_seconds.txt
+          df -h .
+
+      - name: 🔬 Deep Inspect Everything & Write Summary Report
+        env:
+          ROM_LABEL: ${{ inputs.rom_label }}
+          ROM_URL: ${{ inputs.rom_url }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import glob, hashlib, json, os, re, shutil, struct, subprocess, xml.etree.ElementTree as ET
+
+          ROM_LABEL = os.environ["ROM_LABEL"]
+          STOCK_DIR = os.path.abspath("work/extracted_rom")
+          BIN_DIR = os.path.abspath("bin/linux")
+          IMGKIT = os.path.join(BIN_DIR, "imgkit")
+          SUMMARY_PATH = os.environ.get("GITHUB_STEP_SUMMARY", "")
+
+          RAW_SYSTEM = {
+              "boot", "dtbo", "init_boot",
+              "vendor_boot", "vbmeta", "vbmeta_system", "vbmeta_vendor",
+          }
+          FIRMWARES = {
+              "apusys", "cam_vpu1", "cam_vpu2", "cam_vpu3", "ccu",
+              "connsys_bt", "dpm", "gpueb", "gz", "lk", "logo", "mcf_ota",
+              "mcupm", "md1img", "mvpu_algo", "pi_img", "preloader_raw",
+              "scp", "spmfw", "sspm", "tee", "tkv", "vcp",
+          }
+          SKIP_STEMS = {
+              "userdata", "super_empty", "vendor_boot-debug", "cache",
+              "preloader", "preloader_emmc", "preloader_ufs", "tranfs", "efuse",
+          }
+          NF_LOGICAL = {
+              "system", "system_ext", "product", "vendor", "odm",
+              "system_dlkm", "vendor_dlkm", "odm_dlkm", "vendor_ext",
+              "mi_ext",
+              "my_bigball", "my_carrier", "my_company", "my_engineering",
+              "my_heytap", "my_manifest", "my_preload", "my_product",
+              "my_region", "my_stock", "my_version",
+              "tr_carrier", "tr_company", "tr_mi", "tr_overlayfs",
+              "tr_preload", "tr_product", "tr_region", "tr_theme",
+              "tr_manifest", "tr_misc",
+          }
+          NF_NON_SLOTTED = {"super", "cust", "logo", "recovery", "cache", "persist", "efs"}
+          NF_SKIP = {"super_empty", "userdata", "metadata", "cache"}
+
+          def fmt_bytes(n):
+              if n >= 1024 ** 3:
+                  return f"{n / (1024 ** 3):.2f} GiB"
+              if n >= 1024 ** 2:
+                  return f"{n / (1024 ** 2):.2f} MiB"
+              if n >= 1024:
+                  return f"{n / 1024:.1f} KiB"
+              return f"{n} B"
+
+          def stem_of(fname):
+              return re.sub(r"\.(img|bin|mbn|elf|fv)$", "", fname, flags=re.IGNORECASE)
+
+          def parse_sparse_header(path):
+              """Decode Android sparse header & chunk summary without allocating full image."""
+              with open(path, "rb") as f:
+                  hdr = f.read(28)
+                  if len(hdr) < 28:
+                      return None
+                  magic, maj, minv, file_hdr_sz, chunk_hdr_sz, blk_sz, total_blks, total_chunks, crc = struct.unpack("<IHHHHIIII", hdr)
+                  if magic != 0xED26FF3A:
+                      return None
+                  f.seek(file_hdr_sz)
+                  raw_c = fill_c = dc_c = crc_c = 0
+                  raw_bytes = 0
+                  for _ in range(min(total_chunks, 200000)):
+                      ch = f.read(12)
+                      if len(ch) < 12:
+                          break
+                      ctype, _res, chunk_sz, total_sz = struct.unpack("<HHII", ch)
+                      data_len = max(0, total_sz - chunk_hdr_sz)
+                      if ctype == 0xCAC1:
+                          raw_c += 1
+                          raw_bytes += data_len
+                      elif ctype == 0xCAC2:
+                          fill_c += 1
+                      elif ctype == 0xCAC3:
+                          dc_c += 1
+                      elif ctype == 0xCAC4:
+                          crc_c += 1
+                      f.seek(max(0, total_sz - 12), os.SEEK_CUR)
+                  return {
+                      "blk_sz": blk_sz,
+                      "virtual_bytes": blk_sz * total_blks,
+                      "chunks": total_chunks,
+                      "raw_chunks": raw_c,
+                      "fill_chunks": fill_c,
+                      "dont_care_chunks": dc_c,
+                      "raw_payload_bytes": raw_bytes,
+                  }
+
+          def analyze_file(path):
+              sz = os.path.getsize(path)
+              nz = 0
+              first_nz = None
+              h = hashlib.sha256()
+              magic = "UNKNOWN"
+              avb_footer = False
+              sparse_info = None
+
+              if sz == 0:
+                  return {
+                      "size": 0, "aligned_4k": True, "nz": 0, "nz_pct": 0.0,
+                      "first_nz": None, "magic": "EMPTY_0B", "avb": False,
+                      "sha12": h.hexdigest()[:12], "sparse": None,
+                  }
+
+              with open(path, "rb") as f:
+                  head = f.read(8192)
+                  h.update(head)
+                  nz_in_head = len(head) - head.count(b"\x00")
+                  nz += nz_in_head
+                  if nz_in_head > 0:
+                      for i, b in enumerate(head):
+                          if b != 0:
+                              first_nz = i
+                              break
+                  if head[:4] == b"\x3a\xff\x26\xed":
+                      magic = "ANDROID_SPARSE"
+                  elif head[:8] == b"ANDROID!":
+                      magic = "ANDROID_BOOT"
+                  elif head[:8] == b"VNDRBOOT":
+                      magic = "VENDOR_BOOT"
+                  elif head[:4] == b"AVB0":
+                      magic = "AVB_VBMETA"
+                  elif head[:4] == b"\xd7\xb7\xab\x1e":
+                      magic = "DTBO"
+                  elif head[:4] == b"\xd0\x0d\xfe\xed":
+                      magic = "FDT_DTB"
+                  elif head[:4] == b"\x7fELF":
+                      magic = "ELF"
+                  elif head[:4] == b"\x88\x16\x88\x58":
+                      magic = "MTK_IMG_HDR"
+                  elif head[:4] == b"MMM\x01" or head[:9] == b"EMMC_BOOT" or head[:8] == b"UFS_BOOT":
+                      magic = "MTK_PRELOADER"
+                  elif len(head) >= 0x404 and head[0x400:0x404] == b"\xe2\xe1\xf5\xe0":
+                      magic = "EROFS"
+                  elif len(head) >= 0x43a and head[0x438:0x43a] == b"\x53\xef":
+                      magic = "EXT4"
+                  elif len(head) >= 0x404 and head[0x400:0x404] == b"\x10\x20\xf5\xf2":
+                      magic = "F2FS"
+                  elif (len(head) >= 0x1004 and head[0x1000:0x1004] == b"gDlc") or head[:4] == b"gDlc":
+                      magic = "LP_SUPER_RAW"
+                  elif head[:2] == b"PK":
+                      magic = "ZIP"
+                  elif head[:4] == b"\x28\xb5\x2f\xfd":
+                      magic = "ZSTD"
+                  else:
+                      magic = f"HEX:{head[:8].hex()}"
+
+                  offset = len(head)
+                  tail = head[-64:]
+                  while True:
+                      chunk = f.read(4 * 1024 * 1024)
+                      if not chunk:
+                          break
+                      h.update(chunk)
+                      c_nz = len(chunk) - chunk.count(b"\x00")
+                      if c_nz > 0 and first_nz is None:
+                          for i, b in enumerate(chunk):
+                              if b != 0:
+                                  first_nz = offset + i
+                                  break
+                      nz += c_nz
+                      offset += len(chunk)
+                      tail = (tail + chunk)[-64:]
+                  if b"AVBf" in tail:
+                      avb_footer = True
+
+              if nz == 0:
+                  magic = "ALL_ZERO_STUB"
+              elif magic == "ANDROID_SPARSE":
+                  sparse_info = parse_sparse_header(path)
+
+              return {
+                  "size": sz,
+                  "aligned_4k": (sz % 4096 == 0),
+                  "nz": nz,
+                  "nz_pct": (nz / sz * 100.0) if sz else 0.0,
+                  "first_nz": first_nz,
+                  "magic": magic,
+                  "avb": avb_footer,
+                  "sha12": h.hexdigest()[:12],
+                  "sparse": sparse_info,
+              }
+
+          def classify_builder(stem):
+              lo = stem.lower()
+              if lo in RAW_SYSTEM:
+                  return "RAW_SYSTEM"
+              if lo in FIRMWARES:
+                  return "FIRMWARES"
+              if lo in SKIP_STEMS:
+                  return "SKIP_STEMS"
+              return "UNCLASSIFIED"
+
+          def classify_nf(stem):
+              lo = stem.lower()
+              if lo in NF_SKIP:
+                  return "SKIPPED"
+              if lo in NF_LOGICAL:
+                  return "LOGICAL"
+              if lo in NF_NON_SLOTTED:
+                  return "NON_SLOTTED"
+              return "SLOTTED_PHYS"
+
+          def parse_scatter_files(root_dir):
+              rows = []
+              # MTK text scatter
+              for p in sorted(glob.glob(os.path.join(root_dir, "**", "*scatter*.txt"), recursive=True)):
+                  rel = os.path.relpath(p, root_dir)
+                  txt = open(p, "r", encoding="utf-8", errors="replace").read()
+                  cur = {}
+                  for ln in txt.splitlines():
+                      s = ln.strip()
+                      if s.startswith("- partition_index:"):
+                          if cur:
+                              rows.append((rel, cur))
+                          cur = {}
+                      elif ":" in s and not s.startswith("#"):
+                          k, v = s.split(":", 1)
+                          cur[k.strip()] = v.strip()
+                  if cur:
+                      rows.append((rel, cur))
+              # MTK XML scatter
+              for p in sorted(glob.glob(os.path.join(root_dir, "**", "*scatter*.xml"), recursive=True)):
+                  rel = os.path.relpath(p, root_dir)
+                  try:
+                      tree = ET.parse(p)
+                      for elem in tree.iter():
+                          if elem.tag.lower() == "partition_index":
+                              cur = {}
+                              for child in elem:
+                                  cur[child.tag.strip()] = (child.text or "").strip()
+                              if cur:
+                                  rows.append((rel, cur))
+                  except Exception as e:
+                      rows.append((rel, {"partition_name": f"XML_PARSE_ERR: {e}", "file_name": "", "is_download": "false"}))
+              return rows
+
+          meta = json.load(open("work/frbox_meta.json", encoding="utf-8"))
+          dl_sec = open("work/download_seconds.txt").read().strip()
+          ex_sec = open("work/extract_seconds.txt").read().strip()
+
+          out = []
+          out.append(f"# 🔬 Deep ROM Inspection Report — {ROM_LABEL}")
+          out.append("")
+          out.append("## 1. Archive & Share Overview")
+          out.append("")
+          out.append("| Field | Value |")
+          out.append("| :--- | :--- |")
+          out.append(f"| **Share Name** | `{meta.get('share_name', '')}` |")
+          out.append(f"| **Share Expiration** | `{meta.get('expiration', '')}` |")
+          out.append(f"| **Downloaded Archive** | `{meta.get('name', '')}` ({fmt_bytes(meta.get('size', 0))}, `{meta.get('size', 0):,}` B) |")
+          out.append(f"| **Download / Extract Time** | `{dl_sec}s` / `{ex_sec}s` |")
+          out.append("")
+          out.append("**Files in FRBox Share:**")
+          for sf in meta.get("share_files", []):
+              out.append(f"- `{sf['path']}` ({fmt_bytes(sf['size'])})")
+          out.append("")
+
+          # Find all super.img and base_dir
+          supers = sorted(
+              glob.glob(os.path.join(STOCK_DIR, "**", "super.img"), recursive=True),
+              key=lambda p: len(p.split(os.sep)),
+          )
+          all_extracted = []
+          for r, _ds, fs in os.walk(STOCK_DIR):
+              for fn in fs:
+                  all_extracted.append(os.path.join(r, fn))
+          all_extracted.sort()
+          total_ext_bytes = sum(os.path.getsize(p) for p in all_extracted)
+          out.append(f"**Extracted total**: `{len(all_extracted)}` files, `{fmt_bytes(total_ext_bytes)}`")
+          out.append("")
+
+          if supers:
+              base_super = os.path.abspath(supers[0])
+              base_dir = os.path.dirname(base_super)
+          else:
+              base_super = None
+              base_dir = STOCK_DIR
+
+          regions = []
+          for entry in os.scandir(base_dir):
+              if entry.is_dir() and os.path.isfile(os.path.join(entry.path, "super.img")):
+                  regions.append((entry.name, os.path.abspath(entry.path)))
+          regions.sort(key=lambda x: x[0].lower())
+
+          out.append(f"- **Resolved Base ROM Dir**: `{os.path.relpath(base_dir, STOCK_DIR)}`")
+          out.append(f"- **All `super.img` Found ({len(supers)})**: " + (", ".join(f"`{os.path.relpath(s, STOCK_DIR)}`" for s in supers) or "None"))
+          out.append(f"- **Detected Region Subfolders ({len(regions)})**: " + (", ".join(f"`{rn}`" for rn, _ in regions) or "None (Single-Region ROM)"))
+          out.append("")
+
+          # Part 2: Scatter Table
+          scatter_rows = parse_scatter_files(STOCK_DIR)
+          dl_scatter = [(src, r) for src, r in scatter_rows if r.get("is_download", "").lower() == "true" or (r.get("file_name", "").upper() not in ("", "NONE"))]
+          out.append("## 2. MTK Scatter / Partition Table Audit")
+          out.append("")
+          if dl_scatter:
+              out.append(f"Found `{len(dl_scatter)}` downloadable/file-mapped partition entries across scatter file(s):")
+              out.append("")
+              out.append("| Scatter | Partition Name | File Name | Op Type | Slot Style |")
+              out.append("| :--- | :--- | :--- | :--- | :--- |")
+              seen_sc = set()
+              for src, r in dl_scatter:
+                  pname = r.get("partition_name", "")
+                  fname = r.get("file_name", "")
+                  op = r.get("operation_type", "")
+                  key = (src, pname, fname)
+                  if key in seen_sc:
+                      continue
+                  seen_sc.add(key)
+                  slot_style = "A/B slotted" if re.search(r"_(a|b)$", pname) else "unslotted"
+                  out.append(f"| `{os.path.basename(src)}` | `{pname}` | `{fname}` | `{op}` | {slot_style} |")
+          else:
+              out.append("No MTK scatter (`*scatter*.txt` / `*scatter*.xml`) files found.")
+          out.append("")
+
+          # Part 3: Non-super files audit (Base + every Region)
+          out.append("## 3. Non-Super Images & Files Audit (Base + Regions)")
+          out.append("")
+          out.append("| Location | File | Size | 4K | Non-Zero | Magic / Format | AVB | SHA12 | Old Class | NF Class | Verdict |")
+          out.append("| :--- | :--- | ---: | :-: | ---: | :--- | :-: | :--- | :--- | :--- | :--- |")
+
+          base_non_super = {}
+          unclassified_real = []
+          real_phys_list = []
+          dummy_phys_list = []
+
+          def audit_dir(loc_label, dpath, is_base=False):
+              for fn in sorted(os.listdir(dpath)):
+                  fp = os.path.join(dpath, fn)
+                  if not os.path.isfile(fp) or fn.lower() == "super.img":
+                      continue
+                  lo = fn.lower()
+                  if not (lo.endswith((".img", ".bin", ".mbn", ".elf", ".fv")) or "scatter" in lo):
+                      continue
+                  if "scatter" in lo and lo.endswith((".txt", ".xml")):
+                      continue
+                  info = analyze_file(fp)
+                  st = stem_of(fn)
+                  b_cls = classify_builder(st)
+                  nf_cls = classify_nf(st)
+                  mag_disp = info["magic"]
+                  if info["sparse"]:
+                      sp = info["sparse"]
+                      mag_disp += f" (virt={fmt_bytes(sp['virtual_bytes'])}, raw={sp['raw_chunks']}/dc={sp['dont_care_chunks']})"
+                  if info["nz"] == 0:
+                      verdict = "DUMMY_ZERO"
+                      dummy_phys_list.append(f"{loc_label}/{fn}")
+                  elif not is_base and fn in base_non_super:
+                      if base_non_super[fn]["sha12"] == info["sha12"]:
+                          verdict = "REAL_IDENTICAL_TO_BASE"
+                      else:
+                          verdict = "REAL_REGION_DIFFERS"
+                          real_phys_list.append(f"{loc_label}/{fn} (overrides base)")
+                  else:
+                      verdict = "REAL"
+                      if is_base:
+                          base_non_super[fn] = info
+                          real_phys_list.append(f"{loc_label}/{fn}")
+                      else:
+                          verdict = "REAL_REGION_ONLY"
+                          real_phys_list.append(f"{loc_label}/{fn} (region-only)")
+                  if verdict.startswith("REAL") and b_cls == "UNCLASSIFIED":
+                      unclassified_real.append(f"{loc_label}/{fn} ({fmt_bytes(info['size'])}, {info['magic']})")
+                  out.append(
+                      f"| `{loc_label}` | `{fn}` | {fmt_bytes(info['size'])} | {'Y' if info['aligned_4k'] else 'N'} "
+                      f"| {info['nz_pct']:.1f}% (`{info['nz']:,}`) | `{mag_disp}` | {'Y' if info['avb'] else 'N'} "
+                      f"| `{info['sha12']}` | `{b_cls}` | `{nf_cls}` | **{verdict}** |"
+                  )
+
+          audit_dir("BASE", base_dir, is_base=True)
+          for rn, rp in regions:
+              audit_dir(f"REGION:{rn}", rp, is_base=False)
+          out.append("")
+
+          # Part 4: Unpack and inspect EVERY super.img
+          out.append("## 4. Deep `super.img` Unpack & Sub-Partition Audit (Base vs Regions)")
+          out.append("")
+
+          def inspect_super(label, super_path):
+              sp_info = analyze_file(super_path)
+              sp_desc = f"`{os.path.relpath(super_path, STOCK_DIR)}` — {fmt_bytes(sp_info['size'])}, `{sp_info['magic']}`, sha12=`{sp_info['sha12']}`"
+              if sp_info["sparse"]:
+                  s = sp_info["sparse"]
+                  sp_desc += f", virtual={fmt_bytes(s['virtual_bytes'])}, raw_chunks={s['raw_chunks']}, fill={s['fill_chunks']}, dont_care={s['dont_care_chunks']}, raw_payload={fmt_bytes(s['raw_payload_bytes'])}"
+              out.append(f"### {label}: {sp_desc}")
+              out.append("")
+
+              tmp_out = os.path.abspath(f"work/inspect_super_{re.sub(r'[^A-Za-z0-9_]', '_', label)}")
+              shutil.rmtree(tmp_out, ignore_errors=True)
+              os.makedirs(tmp_out, exist_ok=True)
+              res = subprocess.run([IMGKIT, "unpack", "-i", super_path, "-o", tmp_out, "-l", "2"], capture_output=True, text=True, cwd=BIN_DIR)
+              out.append(f"- `imgkit unpack` exit code: `{res.returncode}`")
+              if res.returncode != 0:
+                  out.append(f"- `imgkit` error: `{(res.stderr or res.stdout)[:500]}`")
+                  shutil.rmtree(tmp_out, ignore_errors=True)
+                  return {}
+
+              parts = {}
+              out.append("")
+              out.append("| Sub-Partition | Exact Bytes | Human Size | Non-Zero Bytes | Non-Zero % | Magic | AVB | SHA12 | NF Logical? | Verdict |")
+              out.append("| :--- | ---: | ---: | ---: | ---: | :--- | :-: | :--- | :-: | :--- |")
+              for pf in sorted(f for f in os.listdir(tmp_out) if f.endswith(".img")):
+                  fp = os.path.join(tmp_out, pf)
+                  info = analyze_file(fp)
+                  st = stem_of(pf).lower()
+                  in_nf = st in NF_LOGICAL
+                  verdict = "DUMMY_ZERO" if info["nz"] == 0 else ("REAL_FS" if info["magic"] in ("EROFS", "EXT4", "F2FS") else "REAL_DATA")
+                  parts[pf] = info
+                  out.append(
+                      f"| `{pf}` | `{info['size']:,}` | {fmt_bytes(info['size'])} | `{info['nz']:,}` | {info['nz_pct']:.1f}% "
+                      f"| `{info['magic']}` | {'Y' if info['avb'] else 'N'} | `{info['sha12']}` | {'YES' if in_nf else '**MISSING**'} | **{verdict}** |"
+                  )
+              out.append("")
+              shutil.rmtree(tmp_out, ignore_errors=True)
+              return parts
+
+          base_parts = inspect_super("BASE super.img", base_super) if base_super else {}
+          region_parts_map = {}
+          for rn, rp in regions:
+              region_parts_map[rn] = inspect_super(f"REGION `{rn}` super.img", os.path.join(rp, "super.img"))
+
+          # Side-by-side comparison Base vs each Region
+          real_logical_summary = []
+          dummy_logical_summary = []
+          missing_nf_logical = set()
+          cap10mb_bugs = []
+
+          if base_parts:
+              for pf, b in sorted(base_parts.items()):
+                  if stem_of(pf).lower() not in NF_LOGICAL and b["nz"] > 0:
+                      missing_nf_logical.add(pf)
+
+          if regions:
+              out.append("### Base vs Region Merge Comparison")
+              out.append("")
+              for rn, rparts in region_parts_map.items():
+                  out.append(f"#### Base vs `{rn}`")
+                  out.append("")
+                  out.append("| Partition | Base (Size / NZ% / Magic / SHA12) | Region (Size / NZ% / Magic / SHA12) | Merge Verdict | 10MiB Cap Bug? |")
+                  out.append("| :--- | :--- | :--- | :--- | :-: |")
+                  all_p = sorted(set(base_parts.keys()) | set(rparts.keys()))
+                  for pf in all_p:
+                      b = base_parts.get(pf)
+                      r = rparts.get(pf)
+                      if r and r["nz"] > 0 and stem_of(pf).lower() not in NF_LOGICAL:
+                          missing_nf_logical.add(pf)
+                      b_s = f"{fmt_bytes(b['size'])} / {b['nz_pct']:.1f}% / `{b['magic']}` / `{b['sha12']}`" if b else "*(absent)*"
+                      r_s = f"{fmt_bytes(r['size'])} / {r['nz_pct']:.1f}% / `{r['magic']}` / `{r['sha12']}`" if r else "*(absent)*"
+                      bug_flag = "NO"
+                      if b and not r:
+                          mv = "REAL_BASE_ONLY" if b["nz"] > 0 else "EMPTY_BASE_ONLY"
+                          if b["nz"] > 0:
+                              real_logical_summary.append(f"`{pf}` -> **BASE** ({b['magic']}, {fmt_bytes(b['size'])})")
+                          else:
+                              dummy_logical_summary.append(f"`{pf}` (BASE zero stub)")
+                      elif r and not b:
+                          mv = "REAL_REGION_ONLY" if r["nz"] > 0 else "EMPTY_REGION_ONLY"
+                          if r["nz"] > 0:
+                              real_logical_summary.append(f"`{pf}` -> **REGION `{rn}`** (region-only, {r['magic']}, {fmt_bytes(r['size'])})")
+                          else:
+                              dummy_logical_summary.append(f"`{pf}` (REGION `{rn}` zero stub)")
+                      else:
+                          if b["nz"] == 0 and r["nz"] == 0:
+                              mv = "BOTH_ZERO_STUB"
+                              dummy_logical_summary.append(f"`{pf}` (both zero)")
+                          elif r["nz"] == 0 and b["nz"] > 0:
+                              mv = "REGION_STUB_KEEP_BASE"
+                              real_logical_summary.append(f"`{pf}` -> **BASE** (region is zero stub; {b['magic']}, {fmt_bytes(b['size'])})")
+                          elif b["nz"] == 0 and r["nz"] > 0:
+                              mv = "BASE_STUB_USE_REGION"
+                              real_logical_summary.append(f"`{pf}` -> **REGION `{rn}`** (base is zero stub; {r['magic']}, {fmt_bytes(r['size'])})")
+                          elif b["sha12"] == r["sha12"]:
+                              mv = "BOTH_REAL_IDENTICAL"
+                              real_logical_summary.append(f"`{pf}` -> **IDENTICAL** ({b['magic']}, {fmt_bytes(b['size'])})")
+                          else:
+                              mv = "BOTH_REAL_DIFFERENT"
+                              real_logical_summary.append(f"`{pf}` -> **REGION `{rn}` DIFFERS FROM BASE** (base={b['sha12']}, region={r['sha12']})")
+                              if not stem_of(pf).lower().startswith("tr_") and b["nz"] >= 10 * 1024 * 1024 and r["nz"] >= 10 * 1024 * 1024:
+                                  bug_flag = "**YES**"
+                                  cap10mb_bugs.append(f"`{pf}` in `{rn}`")
+                      out.append(f"| `{pf}` | {b_s} | {r_s} | **{mv}** | {bug_flag} |")
+                  out.append("")
+          else:
+              for pf, b in sorted(base_parts.items()):
+                  if b["nz"] > 0:
+                      real_logical_summary.append(f"`{pf}` -> **BASE** ({b['magic']}, {fmt_bytes(b['size'])})")
+                  else:
+                      dummy_logical_summary.append(f"`{pf}` (BASE zero stub)")
+
+          # Part 5: Actionable Ground-Truth Verdict
+          out.append("## 5. Ground-Truth Verdict — Which IMGs Are Real")
+          out.append("")
+          out.append(f"### ✅ Real Logical Partitions ({len(real_logical_summary)})")
+          for item in real_logical_summary:
+              out.append(f"- {item}")
+          out.append("")
+          out.append(f"### 🗑️ Dummy / Zero-Stub Logical Partitions ({len(dummy_logical_summary)})")
+          if dummy_logical_summary:
+              for item in dummy_logical_summary:
+                  out.append(f"- {item}")
+          else:
+              out.append("- None")
+          out.append("")
+          out.append(f"### ⚠️ Unclassified Real Files Missed by Old `FIRMWARES`/`RAW_SYSTEM` ({len(unclassified_real)})")
+          if unclassified_real:
+              for item in unclassified_real:
+                  out.append(f"- `{item}`")
+          else:
+              out.append("- None")
+          out.append("")
+          out.append(f"### ⚠️ Real Logical Partitions Missing from `Newbies-Flasher` `LOGICAL_PARTITIONS` ({len(missing_nf_logical)})")
+          if missing_nf_logical:
+              for item in sorted(missing_nf_logical):
+                  out.append(f"- `{item}`")
+          else:
+              out.append("- None (all real logical partitions are supported by `Newbies-Flasher`)")
+          out.append("")
+          out.append(f"### 🐛 Partitions Hit by Old 10 MiB Non-Zero Cap Bug ({len(cap10mb_bugs)})")
+          if cap10mb_bugs:
+              for item in cap10mb_bugs:
+                  out.append(f"- {item}")
+          else:
+              out.append("- None")
+          out.append("")
+
+          report = "\n".join(out)
+          print(report)
+          if SUMMARY_PATH:
+              with open(SUMMARY_PATH, "a", encoding="utf-8") as sf:
+                  sf.write(report + "\n")
+          PY

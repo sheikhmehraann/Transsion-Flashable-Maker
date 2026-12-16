@@ -1,0 +1,17 @@
+name: Test ROM 1 — N62-IN (16.3.0.155SP22)
+
+on:
+  workflow_dispatch:
+    inputs:
+      rom_url:
+        description: 'ROM 1 FRBox URL (N62-IN / Android 16)'
+        required: false
+        default: 'https://frbox.transsion.com/disk/s/4za2hncsy83?pwd=urJ66A'
+        type: string
+
+jobs:
+  inspect_rom_1:
+    uses: ./.github/workflows/_inspect_rom_reusable.yml
+    with:
+      rom_label: 'ROM 1 — N62-IN / X6871-16.3.0.155SP22(IN009PF001AZ)'
+      rom_url: ${{ inputs.rom_url || 'https://frbox.transsion.com/disk/s/4za2hncsy83?pwd=urJ66A' }}

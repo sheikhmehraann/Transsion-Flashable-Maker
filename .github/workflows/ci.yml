@@ -19,16 +19,33 @@ permissions:
   contents: write
 
 jobs:
-  build-and-test:
-    name: Build, Test, and Verify ARM64 Flasher
+  verify:
+    name: Verify Repo, Clippy, Tests, Static Builds, and QEMU ARM64
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Cache Cargo
         uses: Swatinem/rust-cache@v2
+
+      - name: Verify repository cleanliness
+        run: |
+          set -euo pipefail
+          test ! -f requirements.txt
+          test -z "$(find . -maxdepth 3 \( -name '*.py' -o -name '*.sh' \) -not -path './.git/*')"
+          python3 - <<'PY'
+          import pathlib, sys
+          bad = []
+          for p in list(pathlib.Path("crates").rglob("*.rs")) + list(pathlib.Path(".github/workflows").rglob("*.yml")):
+              txt = p.read_text(encoding="utf-8")
+              if any(ord(c) > 0x2600 for c in txt):
+                  bad.append(str(p))
+          if bad:
+              sys.exit(f"Non-ASCII symbols/emojis found in: {bad}")
+          print("Repository hygiene verified.")
+          PY
 
       - name: Install QEMU and Zig cross-compiler
         run: |
@@ -70,6 +87,9 @@ jobs:
           EOF
           sudo chmod 0755 /usr/local/bin/zig-cc-x64 /usr/local/bin/zig-cc-arm64 /usr/local/bin/zig-ar
 
+      - name: Run Clippy lints
+        run: cargo clippy --workspace --all-targets --jobs "$(nproc)" -- -D warnings
+
       - name: Run workspace tests
         run: cargo test --workspace --jobs "$(nproc)" -- --nocapture
 
@@ -87,17 +107,19 @@ jobs:
 
           mkdir -p bin assets/META-INF/com/google/android
           cp -f target/aarch64-unknown-linux-musl/release/update-binary assets/META-INF/com/google/android/update-binary
-          cp -f target/x86_64-unknown-linux-musl/release/transsion-maker bin/transsion-maker
+          cp -f target/x86_64_unknown_linux_musl/release/transsion-maker bin/transsion-maker
           chmod 0755 bin/transsion-maker assets/META-INF/com/google/android/update-binary
           file bin/transsion-maker assets/META-INF/com/google/android/update-binary
+          file bin/transsion-maker | grep -q "static"
+          file assets/META-INF/com/google/android/update-binary | grep -q "ARM aarch64.*statically linked"
           ./bin/transsion-maker --version
 
-      - name: Deep E2E verification (LP super merge + inspect + pack + QEMU ARM64)
+      - name: Deep E2E verification (LP super merge + inspect + ZSTD/ZIP + QEMU ARM64)
         run: |
           set -euo pipefail
           WORK="/tmp/tfm_e2e"
           rm -rf "$WORK"
-          mkdir -p "$WORK/stock/India" "$WORK/staged" "$WORK/out_zst" "$WORK/out_zip" "$WORK/exec_out"
+          mkdir -p "$WORK/stock/India" "$WORK/staged" "$WORK/out_zst" "$WORK/out_zip" "$WORK/out_both" "$WORK/exec_out"
 
           python3 - "$WORK" <<'PY'
           import hashlib, pathlib, struct, sys
@@ -160,34 +182,28 @@ jobs:
           grep -q "OVERRIDE_BASE" "$WORK/report.md"
 
           ./bin/transsion-maker merge "$WORK/stock" "$WORK/staged" --region IN
-          ./bin/transsion-maker build \
-            --stage-dir "$WORK/staged" \
-            --output "$WORK/out_zst" \
-            --device "Infinix GT 20 Pro" \
-            --codename "X6871" \
-            --version "16.3.0.155SP22(IN009PF001AZ)" \
-            --zst-level 3 \
-            --zip-level 0
 
-          ./bin/transsion-maker build \
-            --stage-dir "$WORK/staged" \
-            --output "$WORK/out_zip" \
-            --device "Infinix GT 20 Pro" \
-            --codename "X6871" \
-            --version "16.3.0.155SP22(IN009PF001AZ)" \
-            --zst-level 0 \
-            --zip-level 6
+          ./bin/transsion-maker build --stage-dir "$WORK/staged" --output "$WORK/out_zst" \
+            --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 --zip-level 0
+
+          ./bin/transsion-maker build --stage-dir "$WORK/staged" --output "$WORK/out_zip" \
+            --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 0 --zip-level 6
+
+          ./bin/transsion-maker build --stage-dir "$WORK/staged" --output "$WORK/out_both" \
+            --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
+            --zst-level 3 --zip-level 6
 
           ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
           ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          test -f "$ZST_ZIP"
-          test -f "$ZIP_ZIP"
+          BOTH_ZIP="$WORK/out_both/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          test -f "$ZST_ZIP" && test -f "$ZIP_ZIP" && test -f "$BOTH_ZIP"
 
-          python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" <<'PY'
+          python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" "$BOTH_ZIP" <<'PY'
           import os, pathlib, shutil, subprocess, sys, zipfile
           work = pathlib.Path(sys.argv[1])
-          zst_zip = pathlib.Path(sys.argv[2])
-          zip_zip = pathlib.Path(sys.argv[3])
+          zst_zip, zip_zip, both_zip = map(pathlib.Path, sys.argv[2:5])
           out_dir = work / "exec_out"
           qemu = shutil.which("qemu-aarch64-static") or shutil.which("qemu-aarch64")
           assert qemu, "qemu-aarch64 not found"
@@ -195,19 +211,22 @@ jobs:
           with zipfile.ZipFile(zst_zip) as z:
               names = z.namelist()
               assert not any(n.startswith(("firmware/", "images/")) for n in names)
-              assert "boot.img.zst" in names and "vbmeta.img.zst" in names and "logo.img.zst" in names
-              assert "system.img.zst" in names and "tr_product.img.zst" in names
+              assert {"boot.img.zst", "vbmeta.img.zst", "logo.img.zst", "system.img.zst", "tr_product.img.zst"}.issubset(names)
               script_txt = z.read("META-INF/com/google/android/updater-script").decode()
-              assert "/dev/block/by-name/boot_a" in script_txt and "/dev/block/by-name/boot_b" in script_txt
-              assert "/dev/block/by-name/vbmeta_a" in script_txt and "/dev/block/by-name/vbmeta_b" in script_txt
+              for part in ("boot", "vbmeta", "logo"):
+                  assert f"/dev/block/by-name/{part}_a" in script_txt
+                  assert f"/dev/block/by-name/{part}_b" in script_txt
               sys_zst = z.read("system.img.zst")
               trp_zst = z.read("tr_product.img.zst")
               vb_zst = z.read("vbmeta.img.zst")
 
           with zipfile.ZipFile(zip_zip) as z:
               info = z.getinfo("boot.img")
-              assert info.compress_type == zipfile.ZIP_DEFLATED
-              assert info.compress_size < info.file_size
+              assert info.compress_type == zipfile.ZIP_DEFLATED and info.compress_size < info.file_size
+
+          with zipfile.ZipFile(both_zip) as z:
+              assert z.getinfo("META-INF/com/google/android/updater-script").compress_type == zipfile.ZIP_DEFLATED
+              assert "boot.img.zst" in z.namelist()
 
           pkg = work / "qemu_tfm.zip"
           script = f"""
@@ -241,12 +260,13 @@ jobs:
               print("STDERR:", stderr)
           assert proc.returncode == 0
           assert "TFM QEMU ARM64 OK" in ui_out
-          # Verify base system.img survived regional zero-stub, while regional tr_product and vbmeta won
           assert (out_dir / "system.img").read_bytes() == b"\xAA" * 4096
           assert (out_dir / "tr_product.img").read_bytes() == b"\x22" * 4096
           assert (out_dir / "vbmeta.img").read_bytes() == b"AVB0" + b"\x02" * 4092
           print("ALL TRANSSION-MAKER E2E CHECKS PASSED")
           PY
+
+          ./bin/transsion-maker probe-gofile auto 3
 
       - name: Commit compiled static binaries
         if: github.event_name == 'push' || inputs.commit_binaries == true

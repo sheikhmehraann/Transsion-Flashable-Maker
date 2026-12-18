@@ -899,11 +899,14 @@ name = "transsion-maker"
 version = "2.0.0"
 dependencies = [
  "anyhow",
+ "base64",
  "byteorder",
  "clap",
  "flate2",
+ "libc",
  "rayon",
  "regex",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
@@ -911,6 +914,7 @@ dependencies = [
  "tempfile",
  "ureq",
  "url",
+ "webpki-roots 0.26.11",
  "zip",
  "zstd",
 ]

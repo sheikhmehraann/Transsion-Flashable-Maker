@@ -201,7 +201,7 @@ jobs:
           test -f "$ZST_ZIP" && test -f "$ZIP_ZIP" && test -f "$BOTH_ZIP"
 
           python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" "$BOTH_ZIP" <<'PY'
-          import os, pathlib, shutil, subprocess, sys, zipfile
+          import hashlib, os, pathlib, shutil, struct, subprocess, sys, textwrap, zipfile
           work = pathlib.Path(sys.argv[1])
           zst_zip, zip_zip, both_zip = map(pathlib.Path, sys.argv[2:5])
           out_dir = work / "exec_out"
@@ -219,6 +219,7 @@ jobs:
               sys_zst = z.read("system.img.zst")
               trp_zst = z.read("tr_product.img.zst")
               vb_zst = z.read("vbmeta.img.zst")
+              op_list_real = z.read("dynamic_partitions_op_list").decode()
 
           with zipfile.ZipFile(zip_zip) as z:
               info = z.getinfo("boot.img")
@@ -228,41 +229,139 @@ jobs:
               assert z.getinfo("META-INF/com/google/android/updater-script").compress_type == zipfile.ZIP_DEFLATED
               assert "boot.img.zst" in z.namelist()
 
+          super_raw = bytearray(256 * 1024)
+          geom = bytearray(52)
+          struct.pack_into("<II", geom, 0, 0x616C4467, 52)
+          struct.pack_into("<III", geom, 40, 65536, 2, 4096)
+          geom[8:40] = hashlib.sha256(geom).digest()
+          super_raw[4096:4148] = geom
+
+          lp_names = ["system_a", "system_b", "tr_mi_a", "mcf_ota_a"]
+          lp_tbl = bytearray()
+          for nm in lp_names:
+              ent = bytearray(52)
+              nb = nm.encode()
+              ent[:len(nb)] = nb
+              lp_tbl.extend(ent)
+
+          lp_hdr = bytearray(256)
+          struct.pack_into("<IHH", lp_hdr, 0, 0x414C5030, 10, 2)
+          struct.pack_into("<I", lp_hdr, 8, 256)
+          struct.pack_into("<I", lp_hdr, 44, len(lp_tbl))
+          lp_hdr[48:80] = hashlib.sha256(lp_tbl).digest()
+          struct.pack_into("<III", lp_hdr, 80, 0, len(lp_names), 52)
+          lp_hdr[12:44] = hashlib.sha256(lp_hdr).digest()
+          super_raw[12288:12544] = lp_hdr
+          super_raw[12544:12544 + len(lp_tbl)] = lp_tbl
+
+          mock_lptools = textwrap.dedent("""\
+              #!/bin/sh
+              set -eu
+              echo "$*" >> /tmp/lptools_calls.log
+              cmd="$1"
+              shift
+              case "$cmd" in
+                clear-cow)
+                  echo "Couldn't get a bootcontrol HAL. You can clear cow only on V AB devices" >&2
+                  exit 1
+                  ;;
+                unlimited-group)
+                  [ "$#" -eq 0 ] || { echo "unexpected args for unlimited-group: $*" >&2; exit 2; }
+                  exit 0
+                  ;;
+                create)
+                  [ "$#" -eq 2 ] || { echo "create requires 2 args, got $#: $*" >&2; exit 2; }
+                  [ "$2" != "0" ] || { echo "create got size 0 for $1" >&2; exit 2; }
+                  exit 0
+                  ;;
+                resize)
+                  [ "$#" -eq 2 ] || { echo "resize requires 2 args, got $#" >&2; exit 2; }
+                  exit 0
+                  ;;
+                map)
+                  [ "$#" -eq 1 ] || { echo "map requires 1 arg, got $#" >&2; exit 2; }
+                  : > "/dev/block/mapper/$1"
+                  exit 0
+                  ;;
+                unmap)
+                  [ "$#" -eq 1 ] || { echo "unmap requires 1 arg, got $#" >&2; exit 2; }
+                  rm -f "/dev/block/mapper/$1"
+                  exit 0
+                  ;;
+                remove)
+                  [ "$#" -eq 1 ] || { echo "remove requires 1 arg, got $#" >&2; exit 2; }
+                  exit 0
+                  ;;
+                *)
+                  echo "unsupported lptools command: $cmd $*" >&2
+                  exit 2
+                  ;;
+              esac
+          """)
+
+          slot_ref = "$" + "{SLOT}"
           pkg = work / "qemu_tfm.zip"
           script = f"""
           ui_print "TFM QEMU ARM64 start"
-          package_flash_partition "0" "system.img.zst" "{out_dir}/system.img"
-          package_flash_partition "0" "tr_product.img.zst" "{out_dir}/tr_product.img"
+          set SLOT "_a"
+          update_dynamic_partitions "dynamic_partitions_op_list"
+          package_flash_partition "0" "system.img.zst" "/dev/block/mapper/system{slot_ref}"
+          package_flash_partition "0" "tr_product.img.zst" "/dev/block/mapper/tr_product{slot_ref}"
           package_flash_partition "0" "vbmeta.img.zst" "{out_dir}/vbmeta.img"
+          remap_dynamic_partitions "dynamic_partitions_op_list"
           sync
           ui_print "TFM QEMU ARM64 OK"
           """.strip() + "\n"
           with zipfile.ZipFile(pkg, "w", zipfile.ZIP_STORED) as z:
               z.writestr("META-INF/com/google/android/updater-script", script)
+              z.writestr("META-INF/bin/lptools/lptools", mock_lptools)
+              z.writestr("dynamic_partitions_op_list", op_list_real)
               z.writestr("system.img.zst", sys_zst)
               z.writestr("tr_product.img.zst", trp_zst)
               z.writestr("vbmeta.img.zst", vb_zst)
 
-          r_fd, w_fd = os.pipe()
-          os.set_inheritable(w_fd, True)
-          proc = subprocess.Popen(
-              [qemu, "assets/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
-              pass_fds=(w_fd,),
-              stdout=subprocess.PIPE,
-              stderr=subprocess.PIPE,
-              text=True,
-          )
-          os.close(w_fd)
-          ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
-          _, stderr = proc.communicate(timeout=60)
-          print(ui_out)
-          if stderr:
-              print("STDERR:", stderr)
-          assert proc.returncode == 0
-          assert "TFM QEMU ARM64 OK" in ui_out
-          assert (out_dir / "system.img").read_bytes() == b"\xAA" * 4096
-          assert (out_dir / "tr_product.img").read_bytes() == b"\x22" * 4096
-          assert (out_dir / "vbmeta.img").read_bytes() == b"AVB0" + b"\x02" * 4092
+          subprocess.run(["sudo", "mkdir", "-p", "/dev/block/by-name", "/dev/block/mapper"], check=True)
+          subprocess.run(["sudo", "chmod", "1777", "/dev/block/by-name", "/dev/block/mapper"], check=True)
+          for p in ("/tmp/lptools", "/tmp/lptools_calls.log", "/dev/block/by-name/super", "/dev/block/mapper/system_a", "/dev/block/mapper/tr_product_a"):
+              if os.path.exists(p):
+                  os.unlink(p)
+          pathlib.Path("/dev/block/by-name/super").write_bytes(bytes(super_raw))
+
+          try:
+              r_fd, w_fd = os.pipe()
+              os.set_inheritable(w_fd, True)
+              proc = subprocess.Popen(
+                  [qemu, "assets/META-INF/com/google/android/update-binary", "3", str(w_fd), str(pkg)],
+                  pass_fds=(w_fd,),
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.PIPE,
+                  text=True,
+              )
+              os.close(w_fd)
+              ui_out = os.fdopen(r_fd, "r", encoding="utf-8", errors="replace").read()
+              _, stderr = proc.communicate(timeout=60)
+              print(ui_out)
+              if stderr:
+                  print("STDERR:", stderr)
+              assert proc.returncode == 0
+              assert "TFM QEMU ARM64 OK" in ui_out
+              assert pathlib.Path("/dev/block/mapper/system_a").read_bytes() == b"\xAA" * 4096
+              assert pathlib.Path("/dev/block/mapper/tr_product_a").read_bytes() == b"\x22" * 4096
+              assert (out_dir / "vbmeta.img").read_bytes() == b"AVB0" + b"\x02" * 4092
+
+              lp_log = pathlib.Path("/tmp/lptools_calls.log").read_text().splitlines()
+              assert "clear-cow" in lp_log
+              assert "unlimited-group" in lp_log
+              assert "remove tr_mi_a" in lp_log
+              assert "remove mcf_ota_a" in lp_log
+              assert "remove system_b" in lp_log
+              assert "create system_a 4096" in lp_log
+              assert "create tr_product_a 4096" in lp_log
+              assert not any("add-group" in l or "userdata" in l or "preloader_raw" in l for l in lp_log), lp_log
+          finally:
+              for p in ("/tmp/lptools", "/tmp/lptools_calls.log", "/dev/block/by-name/super", "/dev/block/mapper/system_a", "/dev/block/mapper/tr_product_a"):
+                  if os.path.exists(p):
+                      os.unlink(p)
           print("ALL TRANSSION-MAKER E2E CHECKS PASSED")
           PY
 

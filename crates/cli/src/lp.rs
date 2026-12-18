@@ -288,7 +288,6 @@ mod tests {
     fn build_synthetic_super(raw_size: usize) -> Vec<u8> {
         let mut buf = vec![0u8; raw_size];
 
-        // Geometry at offset 4096 (52 bytes)
         let mut geom = vec![0u8; 52];
         geom[0..4].copy_from_slice(&LP_GEOMETRY_MAGIC.to_le_bytes());
         geom[4..8].copy_from_slice(&52u32.to_le_bytes());
@@ -299,7 +298,6 @@ mod tests {
         geom[8..40].copy_from_slice(&gsum);
         buf[4096..4096 + 52].copy_from_slice(&geom);
 
-        // Two partitions: system_a (8 sectors at sector 2048 = 1 MiB) and vendor_a (8 zero sectors)
         let mut tables = Vec::new();
         let mut write_part = |name: &str, first_ext: u32, num_exts: u32| {
             let mut n = [0u8; 36];
@@ -314,12 +312,10 @@ mod tests {
         write_part("vendor_a", 1, 1);
 
         let exts_off = tables.len() as u32;
-        // Extent 0: LINEAR 8 sectors from sector 2048
         tables.write_u64::<LittleEndian>(8).unwrap();
         tables.write_u32::<LittleEndian>(LP_TARGET_LINEAR).unwrap();
         tables.write_u64::<LittleEndian>(2048).unwrap();
         tables.write_u32::<LittleEndian>(0).unwrap();
-        // Extent 1: LINEAR 8 sectors from sector 2056 (all zero)
         tables.write_u64::<LittleEndian>(8).unwrap();
         tables.write_u32::<LittleEndian>(LP_TARGET_LINEAR).unwrap();
         tables.write_u64::<LittleEndian>(2056).unwrap();
@@ -333,11 +329,9 @@ mod tests {
         hdr[8..12].copy_from_slice(&256u32.to_le_bytes());
         hdr[44..48].copy_from_slice(&(tables.len() as u32).to_le_bytes());
         hdr[48..80].copy_from_slice(&tbl_sum);
-        // partitions desc
         hdr[80..84].copy_from_slice(&0u32.to_le_bytes());
         hdr[84..88].copy_from_slice(&2u32.to_le_bytes());
         hdr[88..92].copy_from_slice(&52u32.to_le_bytes());
-        // extents desc
         hdr[92..96].copy_from_slice(&exts_off.to_le_bytes());
         hdr[96..100].copy_from_slice(&2u32.to_le_bytes());
         hdr[100..104].copy_from_slice(&24u32.to_le_bytes());
@@ -347,7 +341,6 @@ mod tests {
         buf[12288..12288 + 256].copy_from_slice(&hdr);
         buf[12288 + 256..12288 + 256 + tables.len()].copy_from_slice(&tables);
 
-        // Payload for system_a at 1 MiB
         buf[2048 * 512..2048 * 512 + 4096].fill(0x5C);
         buf
     }

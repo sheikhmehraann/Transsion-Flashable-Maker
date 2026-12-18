@@ -10,7 +10,8 @@ Pure-Rust pipeline that converts Transsion stock firmware packages (base + regio
 - Root-level image packaging with no `firmware/` or `images/` subdirectory.
 - Full multi-threaded ZSTD compression (`--zst-level 1..22`) and ZIP Deflate compression (`--zip-level 0..9`).
 - Output naming: `<codename>-<version>-Flashable.zip` (for example `X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip`).
-- Built-in FRBox / PDS share resolver, deep ROM Markdown auditor, and streaming Gofile uploader.
+- Concurrent 32-connection HTTP Range downloader (FRBox, GoFile, Pixeldrain, Google Drive, MediaFire, Dropbox, SourceForge, OneDrive) and streaming `rustls` GoFile uploader with single-pass SHA-256.
+- Static ARM64 recovery `update-binary` supporting `phhusson/lptools` syntax, `liblp` `super` partition cleanup, and optional post-flash verification.
 
 ## Layout
 
@@ -18,12 +19,10 @@ Pure-Rust pipeline that converts Transsion stock firmware packages (base + regio
 - `crates/flasher` - static ARM64 recovery `update-binary` (`assets/META-INF/com/google/android/update-binary`).
 - `assets/META-INF/bin/` - static ARM64 `avbctl` and `lptools`.
 - `.github/workflows/ci.yml` - tests, static musl builds, QEMU ARM64 E2E verification, and binary publishing.
-- `.github/workflows/release-rom.yml` - full stock ROM download, unpack, merge, build, and Gofile upload pipeline.
+- `.github/workflows/release-rom.yml` - full stock ROM download, unpack, merge, build, and GoFile upload pipeline.
 - `.github/workflows/inspect-rom.yml` - deep stock ROM static + `super.img` audit report generator.
 
 ## CLI Usage
-
-Full end-to-end pipeline:
 
 ```bash
 ./bin/transsion-maker pipeline \

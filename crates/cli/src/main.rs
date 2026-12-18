@@ -1,7 +1,8 @@
 mod download;
 mod extract;
-mod frbox;
-mod gofile;
+mod gofile_api;
+mod hosts;
+mod http;
 mod inspect;
 mod lp;
 mod merge;
@@ -26,6 +27,8 @@ enum Commands {
     Download {
         url: String,
         output: PathBuf,
+        #[arg(long, default_value_t = 32)]
+        connections: usize,
     },
     Extract {
         archive: PathBuf,
@@ -106,6 +109,8 @@ enum Commands {
         zip_level: u8,
         #[arg(long, default_value = "skip")]
         vbmeta: String,
+        #[arg(long, default_value_t = 32)]
+        connections: usize,
         #[arg(long)]
         assets_dir: Option<PathBuf>,
         #[arg(long, default_value_t = true)]
@@ -136,7 +141,11 @@ fn default_assets_dir() -> PathBuf {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
-        Commands::Download { url, output } => download::download_url(&url, &output),
+        Commands::Download {
+            url,
+            output,
+            connections,
+        } => download::download_url(&url, &output, connections),
         Commands::Extract { archive, out_dir } => extract::extract_archive(&archive, &out_dir),
         Commands::UnpackSuper {
             super_img,
@@ -198,12 +207,15 @@ fn main() -> Result<()> {
             folder_id,
             zone,
         } => {
-            let res = gofile::upload_file(&file, token.as_deref(), folder_id.as_deref(), &zone)?;
-            println!("[upload] Link: {} (server: {})", res.download_page, res.server);
+            let res = gofile_api::upload_file(&file, token.as_deref(), folder_id.as_deref(), &zone)?;
+            println!(
+                "[upload] Link: {} (server: {}, sha256: {})",
+                res.download_page, res.server, res.sha256
+            );
             Ok(())
         }
         Commands::ProbeGofile { zone, top } => {
-            for (srv, ms) in gofile::rank_servers(&zone, top)? {
+            for (srv, ms) in gofile_api::rank_servers(&zone, top)? {
                 println!("{}.gofile.io {}ms", srv, ms);
             }
             Ok(())
@@ -219,6 +231,7 @@ fn main() -> Result<()> {
             zst_level,
             zip_level,
             vbmeta,
+            connections,
             assets_dir,
             upload,
             token,
@@ -232,7 +245,7 @@ fn main() -> Result<()> {
             let extracted = work_dir.join("extracted");
             let staged = work_dir.join("staged");
 
-            download::download_url(&url, &archive)?;
+            download::download_url(&url, &archive, connections)?;
             extract::extract_archive(&archive, &extracted)?;
             let _ = fs::remove_file(&archive);
 
@@ -267,12 +280,13 @@ fn main() -> Result<()> {
 
             if upload {
                 let res =
-                    gofile::upload_file(&built, token.as_deref(), folder_id.as_deref(), &zone)?;
+                    gofile_api::upload_file(&built, token.as_deref(), folder_id.as_deref(), &zone)?;
                 println!(
-                    "[pipeline] Published {} -> {} ({})",
+                    "[pipeline] Published {} -> {} ({}, sha256: {})",
                     built.display(),
                     res.download_page,
-                    res.server
+                    res.server,
+                    res.sha256
                 );
             }
             Ok(())

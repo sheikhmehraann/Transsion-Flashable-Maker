@@ -2,10 +2,12 @@ use anyhow::{Context, Result, bail};
 use flate2::read::GzDecoder;
 use rayon::prelude::*;
 use std::fs::{self, File};
-use std::io::{self, Read};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use zip::ZipArchive;
+
+const COPY_BUF: usize = 2 * 1024 * 1024;
 
 enum Kind {
     Zip,
@@ -60,6 +62,18 @@ fn safe_join(base: &Path, rel: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+fn copy_buffered<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> io::Result<()> {
+    let mut buf = vec![0u8; COPY_BUF];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(())
+}
+
 fn extract_zip_parallel(archive_path: &Path, out_dir: &Path) -> Result<()> {
     let file = File::open(archive_path)?;
     let archive = ZipArchive::new(file)?;
@@ -81,8 +95,9 @@ fn extract_zip_parallel(archive_path: &Path, out_dir: &Path) -> Result<()> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut out = File::create(&dest)?;
-        io::copy(&mut entry, &mut out)?;
+        let mut out = BufWriter::with_capacity(COPY_BUF, File::create(&dest)?);
+        copy_buffered(&mut entry, &mut out)?;
+        out.flush()?;
         Ok(())
     })?;
     Ok(())
@@ -121,39 +136,29 @@ pub fn extract_archive(archive_path: &Path, out_dir: &Path) -> Result<()> {
     match detect_kind(archive_path)? {
         Kind::Zip => extract_zip_parallel(archive_path, out_dir)?,
         Kind::Zstd => {
-            let dec = zstd::stream::read::Decoder::new(File::open(archive_path)?)?;
+            let dec = zstd::stream::read::Decoder::new(BufReader::with_capacity(
+                COPY_BUF,
+                File::open(archive_path)?,
+            ))?;
             if lower.ends_with(".tar.zst") || lower.ends_with(".tzst") {
                 tar::Archive::new(dec).unpack(out_dir)?;
             } else {
-                let stem = archive_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("output.img");
-                let mut dec = dec;
-                let mut out = File::create(out_dir.join(stem))?;
-                io::copy(&mut dec, &mut out)?;
+                let mut reader = dec;
+                let mut out = BufWriter::with_capacity(COPY_BUF, File::create(out_dir.join("super.img"))?);
+                copy_buffered(&mut reader, &mut out)?;
+                out.flush()?;
             }
         }
         Kind::Gzip => {
-            let dec = GzDecoder::new(File::open(archive_path)?);
-            if lower.ends_with(".tar.gz") || lower.ends_with(".tgz") {
-                tar::Archive::new(dec).unpack(out_dir)?;
-            } else {
-                let stem = archive_path
-                    .file_stem()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("output.img");
-                let mut dec = dec;
-                let mut out = File::create(out_dir.join(stem))?;
-                io::copy(&mut dec, &mut out)?;
-            }
+            let dec = GzDecoder::new(BufReader::with_capacity(COPY_BUF, File::open(archive_path)?));
+            tar::Archive::new(dec).unpack(out_dir)?;
         }
-        Kind::Tar => tar::Archive::new(File::open(archive_path)?).unpack(out_dir)?,
-        Kind::SevenZ | Kind::Rar | Kind::Xz => extract_with_7z(archive_path, out_dir)?,
-        Kind::Unknown => {
-            if extract_with_7z(archive_path, out_dir).is_err() {
-                bail!("unsupported archive format: {}", archive_path.display());
-            }
+        Kind::Tar => {
+            tar::Archive::new(BufReader::with_capacity(COPY_BUF, File::open(archive_path)?))
+                .unpack(out_dir)?;
+        }
+        Kind::SevenZ | Kind::Rar | Kind::Xz | Kind::Unknown => {
+            extract_with_7z(archive_path, out_dir)?;
         }
     }
     Ok(())

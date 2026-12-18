@@ -23,12 +23,12 @@ jobs:
           set -euo pipefail
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
 
-      - name: Install transfer and archive tools
+      - name: Install fallback archive tools
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends aria2 p7zip-full
+          sudo apt-get install -y -qq --no-install-recommends p7zip-full
 
       - name: Audit ROM with Rust CLI
         run: |

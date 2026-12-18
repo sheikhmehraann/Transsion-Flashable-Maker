@@ -57,13 +57,13 @@ fn execute_script(
                 ui.print(&msg);
             }
             "show_progress" if tokens.len() >= 3 => {
-                ui.show_progress(
-                    tokens[1].parse().unwrap_or(0.0),
-                    tokens[2].parse().unwrap_or(0),
-                );
+                let frac: f32 = tokens[1].parse().unwrap_or(0.0);
+                let secs: i32 = tokens[2].parse().unwrap_or(0);
+                ui.show_progress(frac, secs);
             }
             "set_progress" if tokens.len() >= 2 => {
-                ui.set_progress(tokens[1].parse().unwrap_or(0.0));
+                let frac: f32 = tokens[1].parse().unwrap_or(0.0);
+                ui.set_progress(frac);
             }
             "set" if tokens.len() >= 3 => {
                 vars.insert(tokens[1].clone(), tokens[2].clone());
@@ -76,6 +76,18 @@ fn execute_script(
             }
             "verify_sha256" if tokens.len() >= 3 => {
                 block::verify_sha256(archive, &tokens[1], &tokens[2])?;
+            }
+            "verify_block_sha256" if tokens.len() >= 4 => {
+                let expected_bytes: u64 = tokens[2]
+                    .parse()
+                    .with_context(|| format!("invalid byte count '{}'", tokens[2]))?;
+                block::verify_block_sha256(&tokens[1], expected_bytes, &tokens[3], ui)?;
+            }
+            "verify_block_size" if tokens.len() >= 3 => {
+                let min_bytes: u64 = tokens[2]
+                    .parse()
+                    .with_context(|| format!("invalid byte count '{}'", tokens[2]))?;
+                block::verify_block_size(&tokens[1], min_bytes, ui)?;
             }
             "package_extract_file" if tokens.len() >= 3 => {
                 block::package_extract_file(archive, &tokens[1], &tokens[2], ui)?;
@@ -91,9 +103,15 @@ fn execute_script(
                 let slot = vars.get("SLOT").cloned().unwrap_or_else(|| active_slot.clone());
                 dynamic::remap_dynamic_partitions(archive, &tokens[1], &slot)?;
             }
-            "avb_disable" => block::set_avb(archive, false, ui)?,
-            "avb_enable" => block::set_avb(archive, true, ui)?,
-            "run_program" if tokens.len() >= 2 => block::run_program(&tokens[1], &tokens[2..])?,
+            "avb_disable" => {
+                block::set_avb(archive, false, ui)?;
+            }
+            "avb_enable" => {
+                block::set_avb(archive, true, ui)?;
+            }
+            "run_program" if tokens.len() >= 2 => {
+                block::run_program(&tokens[1], &tokens[2..])?;
+            }
             "sync" => unsafe {
                 libc::sync();
             },
@@ -114,8 +132,10 @@ fn run() -> Result<()> {
     }
 
     let out_fd: i32 = args[2].parse().context("invalid output fd")?;
+    let zip_path = &args[3];
     let mut ui = RecoveryUi::from_fd(out_fd);
-    let file = File::open(&args[3]).with_context(|| format!("failed to open {}", args[3]))?;
+
+    let file = File::open(zip_path).with_context(|| format!("failed to open {}", zip_path))?;
     let mut archive = ZipArchive::new(file).context("invalid zip archive")?;
 
     let mut script = String::new();
@@ -128,6 +148,7 @@ fn run() -> Result<()> {
         ui.print(&format!("Error: {:#}", err));
         return Err(err);
     }
+
     Ok(())
 }
 
@@ -135,5 +156,21 @@ fn main() {
     if let Err(err) = run() {
         eprintln!("{:#}", err);
         process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_long_and_braced_vars_first() {
+        let mut vars = HashMap::new();
+        vars.insert("SLOT".to_string(), "_a".to_string());
+        vars.insert("SLOT_OTHER".to_string(), "_b".to_string());
+        assert_eq!(
+            expand_vars("/dev/block/mapper/system${SLOT} $SLOT_OTHER", &vars),
+            "/dev/block/mapper/system_a _b"
+        );
     }
 }

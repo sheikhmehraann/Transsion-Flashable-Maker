@@ -63,12 +63,12 @@ jobs:
           sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL || true
           df -h
 
-      - name: Install transfer and archive tools
+      - name: Install fallback archive tools
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends aria2 p7zip-full
+          sudo apt-get install -y -qq --no-install-recommends p7zip-full
 
       - name: Run full Rust pipeline
         id: pipeline
@@ -101,5 +101,6 @@ jobs:
             echo "- File: \`${{ steps.pipeline.outputs.zip_name }}\`"
             echo "- ZSTD level: \`${{ inputs.zst_level }}\` / ZIP level: \`${{ inputs.zip_level }}\`"
             echo "- Slots: both (_a and _b)"
+            echo "- SHA-256: \`${{ steps.pipeline.outputs.sha256 }}\`"
             echo "- Download: ${{ steps.pipeline.outputs.download_url }}"
           } >> "$GITHUB_STEP_SUMMARY"

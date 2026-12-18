@@ -3,7 +3,7 @@ use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{self, BufReader, BufWriter, Write};
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 use zip::write::SimpleFileOptions;
@@ -135,14 +135,23 @@ fn collect_images(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {
 }
 
 fn compress_zst(src: &Path, dst: &Path, level: i32, workers: u32) -> Result<u64> {
-    let mut reader = BufReader::with_capacity(1024 * 1024, File::open(src)?);
-    let out = BufWriter::with_capacity(1024 * 1024, File::create(dst)?);
+    let src_len = src.metadata()?.len();
+    let mut reader = BufReader::with_capacity(4 * 1024 * 1024, File::open(src)?);
+    let out = BufWriter::with_capacity(4 * 1024 * 1024, File::create(dst)?);
     let mut enc = zstd::stream::write::Encoder::new(out, level)?;
+    let _ = enc.set_pledged_src_size(Some(src_len));
     if workers > 1 {
         let _ = enc.multithread(workers);
     }
     let _ = enc.long_distance_matching(true);
-    io::copy(&mut reader, &mut enc)?;
+    let mut buf = vec![0u8; 4 * 1024 * 1024];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        enc.write_all(&buf[..n])?;
+    }
     let mut inner = enc.finish()?;
     inner.flush()?;
     Ok(dst.metadata()?.len())

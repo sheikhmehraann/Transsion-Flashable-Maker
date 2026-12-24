@@ -27,7 +27,7 @@ enum Commands {
     Download {
         url: String,
         output: PathBuf,
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 48)]
         connections: usize,
     },
     Extract {
@@ -109,7 +109,7 @@ enum Commands {
         zip_level: u8,
         #[arg(long, default_value = "skip")]
         vbmeta: String,
-        #[arg(long, default_value_t = 32)]
+        #[arg(long, default_value_t = 48)]
         connections: usize,
         #[arg(long)]
         assets_dir: Option<PathBuf>,

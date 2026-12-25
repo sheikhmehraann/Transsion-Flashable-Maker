@@ -23,6 +23,11 @@ on:
         required: true
         default: 16.3.0.155SP22(IN009PF001AZ)
         type: string
+      maintainer:
+        description: Maintainer name shown in flashing script
+        required: false
+        default: Mehraan
+        type: string
       region:
         description: Region subfolder or market code (e.g. IN, India, ID)
         required: false
@@ -93,6 +98,7 @@ jobs:
             --device "${{ inputs.device }}" \
             --codename "${{ inputs.codename }}" \
             --version "${{ inputs.version }}" \
+            --maintainer "${{ inputs.maintainer }}" \
             --region "${{ inputs.region }}" \
             --zst-level "${{ inputs.zst_level }}" \
             --zip-level "${{ inputs.zip_level }}" \

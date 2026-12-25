@@ -4,21 +4,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-const SKIP_STATIC: &[&str] = &[
-    "cache",
-    "efuse",
-    "metadata",
-    "preloader",
-    "preloader_emmc",
-    "preloader_ufs",
-    "super",
-    "super_empty",
-    "tranfs",
-    "userdata",
-    "userdata_stripe_0",
-    "userdata_stripe_1",
-    "vendor_boot-debug",
-];
+const SKIP_STATIC: &[&str] = &["super", "super_empty"];
 
 pub struct RomLayout {
     pub base_dir: PathBuf,
@@ -118,10 +104,6 @@ fn select_region_dir(regions: &[PathBuf], requested: &str) -> Option<PathBuf> {
 
 fn is_skipped_static(name: &str) -> bool {
     SKIP_STATIC.contains(&name)
-        || name.starts_with("userdata")
-        || name.ends_with("-debug")
-        || name.starts_with("super")
-        || name.starts_with("mcf_ota_")
 }
 
 fn collect_static_in_dir(dir: &Path) -> Result<BTreeMap<String, PathBuf>> {

@@ -33,7 +33,16 @@ fn execute_script(
 ) -> Result<()> {
     let mut vars = HashMap::new();
     let active_slot = block::get_active_slot();
+    let slot_name = active_slot.trim_start_matches('_').to_ascii_uppercase();
     vars.insert("SLOT".to_string(), active_slot.clone());
+    vars.insert(
+        "SLOT_NAME".to_string(),
+        if slot_name.is_empty() {
+            "A".to_string()
+        } else {
+            slot_name
+        },
+    );
 
     for (idx, raw_line) in script.lines().enumerate() {
         let line = raw_line.trim();

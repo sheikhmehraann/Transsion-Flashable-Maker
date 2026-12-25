@@ -64,6 +64,8 @@ enum Commands {
         codename: String,
         #[arg(long, default_value = "1.0")]
         version: String,
+        #[arg(long, default_value = "Mehraan")]
+        maintainer: String,
         #[arg(long, default_value_t = 3)]
         zst_level: i32,
         #[arg(long, default_value_t = 0)]
@@ -103,6 +105,8 @@ enum Commands {
         version: String,
         #[arg(long, default_value = "")]
         region: String,
+        #[arg(long, default_value = "Mehraan")]
+        maintainer: String,
         #[arg(long, default_value_t = 3)]
         zst_level: i32,
         #[arg(long, default_value_t = 0)]
@@ -181,6 +185,7 @@ fn main() -> Result<()> {
             device,
             codename,
             version,
+            maintainer,
             zst_level,
             zip_level,
             vbmeta,
@@ -192,6 +197,7 @@ fn main() -> Result<()> {
                 device,
                 codename,
                 version,
+                maintainer,
                 zst_level: zst_level.clamp(0, 22),
                 zip_level: zip_level.min(9),
                 vbmeta,
@@ -228,6 +234,7 @@ fn main() -> Result<()> {
             codename,
             version,
             region,
+            maintainer,
             zst_level,
             zip_level,
             vbmeta,
@@ -258,6 +265,7 @@ fn main() -> Result<()> {
                 device,
                 codename,
                 version,
+                maintainer,
                 zst_level: zst_level.clamp(0, 22),
                 zip_level: zip_level.min(9),
                 vbmeta,

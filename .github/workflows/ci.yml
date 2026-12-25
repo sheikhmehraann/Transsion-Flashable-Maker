@@ -195,9 +195,9 @@ jobs:
             --device "Infinix GT 20 Pro" --codename "X6871" --version "16.3.0.155SP22(IN009PF001AZ)" \
             --zst-level 3 --zip-level 6
 
-          ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
-          BOTH_ZIP="$WORK/out_both/X6871-16.3.0.155SP22-IN009PF001AZ-Flashable.zip"
+          ZST_ZIP="$WORK/out_zst/X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
+          ZIP_ZIP="$WORK/out_zip/X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
+          BOTH_ZIP="$WORK/out_both/X6871-16.3.0.155SP22(IN009PF001AZ)-Flashable.zip"
           test -f "$ZST_ZIP" && test -f "$ZIP_ZIP" && test -f "$BOTH_ZIP"
 
           python3 - "$WORK" "$ZST_ZIP" "$ZIP_ZIP" "$BOTH_ZIP" <<'PY'
@@ -211,14 +211,16 @@ jobs:
           with zipfile.ZipFile(zst_zip) as z:
               names = z.namelist()
               assert not any(n.startswith(("firmware/", "images/")) for n in names)
-              assert {"boot.img.zst", "vbmeta.img.zst", "logo.img.zst", "system.img.zst", "tr_product.img.zst"}.issubset(names)
+              assert {"boot.img", "vbmeta.img", "logo.img.zst", "system.img.zst", "tr_product.img.zst", "userdata.img.zst"}.issubset(names)
               script_txt = z.read("META-INF/com/google/android/updater-script").decode()
+              assert "Flashing Script By Mehraan" in script_txt
+              assert "ROM Flashing Completed" in script_txt
               for part in ("boot", "vbmeta", "logo"):
                   assert f"/dev/block/by-name/{part}_a" in script_txt
                   assert f"/dev/block/by-name/{part}_b" in script_txt
               sys_zst = z.read("system.img.zst")
               trp_zst = z.read("tr_product.img.zst")
-              vb_zst = z.read("vbmeta.img.zst")
+              vb_raw = z.read("vbmeta.img")
               op_list_real = z.read("dynamic_partitions_op_list").decode()
 
           with zipfile.ZipFile(zip_zip) as z:
@@ -227,7 +229,8 @@ jobs:
 
           with zipfile.ZipFile(both_zip) as z:
               assert z.getinfo("META-INF/com/google/android/updater-script").compress_type == zipfile.ZIP_DEFLATED
-              assert "boot.img.zst" in z.namelist()
+              assert "boot.img" in z.namelist()
+              assert "system.img.zst" in z.namelist()
 
           super_raw = bytearray(256 * 1024)
           geom = bytearray(52)
@@ -314,7 +317,7 @@ jobs:
           update_dynamic_partitions "dynamic_partitions_op_list"
           package_flash_partition "0" "system.img.zst" "/dev/block/mapper/system{slot_ref}"
           package_flash_partition "0" "tr_product.img.zst" "/dev/block/mapper/tr_product{slot_ref}"
-          package_flash_partition "0" "vbmeta.img.zst" "{out_dir}/vbmeta.img"
+          package_flash_partition "3" "vbmeta.img" "{out_dir}/vbmeta.img"
           remap_dynamic_partitions "dynamic_partitions_op_list"
           sync
           ui_print "TFM QEMU ARM64 OK"
@@ -325,7 +328,7 @@ jobs:
               z.writestr("dynamic_partitions_op_list", op_list_real)
               z.writestr("system.img.zst", sys_zst)
               z.writestr("tr_product.img.zst", trp_zst)
-              z.writestr("vbmeta.img.zst", vb_zst)
+              z.writestr("vbmeta.img", vb_raw)
 
           subprocess.run(["sudo", "mkdir", "-p", "/dev/block/by-name", "/dev/block/mapper"], check=True)
           subprocess.run(["sudo", "chmod", "1777", "/dev/block/by-name", "/dev/block/mapper"], check=True)

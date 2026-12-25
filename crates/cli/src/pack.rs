@@ -206,7 +206,13 @@ fn write_zip_bytes(
 fn resolve_output_path(cfg: &PackConfig) -> PathBuf {
     let default_name = naming::format_flashable_filename(&cfg.codename, &cfg.version);
     match &cfg.output {
-        Some(p) if p.is_dir() || p.to_string_lossy().ends_with(['/', '\\']) => p.join(default_name),
+        Some(p)
+            if p.is_dir()
+                || p.to_string_lossy().ends_with(['/', '\\'])
+                || !p.extension().is_some_and(|e| e.eq_ignore_ascii_case("zip")) =>
+        {
+            p.join(default_name)
+        }
         Some(p) => p.clone(),
         None => PathBuf::from(default_name),
     }

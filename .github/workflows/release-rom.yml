@@ -1,13 +1,36 @@
-name: Release Transsion Flashable
+name: Release Transsion Anti-Crack ROM
 
 on:
   workflow_dispatch:
     inputs:
+      rom_type:
+        description: ROM source type (auto, ota, incremental, transsion)
+        required: true
+        default: auto
+        type: choice
+        options:
+          - auto
+          - ota
+          - incremental
+          - transsion
       rom_url:
-        description: Stock firmware URL (FRBox, Gofile, Pixeldrain, Dropbox, GDrive, Direct)
+        description: ROM / OTA / Incremental OTA / FRBox URL
         required: true
         default: https://frbox.transsion.com/disk/s/4za2hncsy83?pwd=urJ66A
         type: string
+      base_url:
+        description: Base Full OTA URL (required only for incremental OTA)
+        required: false
+        default: ''
+        type: string
+      output_mode:
+        description: Output mode (flashable ZIP or patched system.img to GoFile)
+        required: true
+        default: flashable
+        type: choice
+        options:
+          - flashable
+          - system-gofile
       device:
         description: Device display name
         required: true
@@ -29,22 +52,22 @@ on:
         default: Mehraan
         type: string
       region:
-        description: Region subfolder or market code (e.g. IN, India, ID)
+        description: Region subfolder or market code for Transsion firmware (e.g. IN, ID)
         required: false
         default: IN
         type: string
       zst_level:
-        description: ZSTD compression level (0 = raw, 1-22 = ZSTD)
+        description: ZSTD compression level for flashable mode (0 = raw, 1-22 = ZSTD)
         required: false
         default: '3'
         type: string
       zip_level:
-        description: ZIP compression level (0 = store, 1-9 = deflate)
+        description: ZIP compression level for flashable mode (0 = store, 1-9 = deflate)
         required: false
         default: '0'
         type: string
       vbmeta:
-        description: AVB vbmeta mode
+        description: AVB vbmeta mode for flashable mode
         required: false
         default: skip
         type: choice
@@ -55,7 +78,7 @@ on:
 
 jobs:
   release:
-    name: Build and Publish Flashable ROM
+    name: Patch Anti-Crack and Publish
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
@@ -74,16 +97,14 @@ jobs:
             net.ipv4.tcp_rmem="4096 1048576 16777216" net.ipv4.tcp_wmem="4096 1048576 16777216" >/dev/null || true
           df -h
 
-      - name: Install fallback archive tools if missing
+      - name: Install image and archive tools
         run: |
           set -euo pipefail
-          if ! command -v 7z >/dev/null 2>&1 && ! command -v 7zz >/dev/null 2>&1; then
-            export DEBIAN_FRONTEND=noninteractive
-            sudo apt-get update -qq
-            sudo apt-get install -y -qq --no-install-recommends p7zip-full
-          fi
+          export DEBIAN_FRONTEND=noninteractive
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends erofs-utils e2fsprogs p7zip-full
 
-      - name: Run full Rust pipeline
+      - name: Run Rust anti-crack pipeline
         id: pipeline
         env:
           GOFILE_TOKEN: ${{ secrets.GOFILE_TOKEN }}
@@ -92,7 +113,10 @@ jobs:
           set -euo pipefail
           chmod +x bin/transsion-maker assets/META-INF/com/google/android/update-binary
           ./bin/transsion-maker pipeline \
+            --rom-type "${{ inputs.rom_type }}" \
             --url "${{ inputs.rom_url }}" \
+            --base-url "${{ inputs.base_url }}" \
+            --output-mode "${{ inputs.output_mode }}" \
             --work-dir /tmp/tfm_work \
             --output-dir /tmp/tfm_out \
             --device "${{ inputs.device }}" \
@@ -110,12 +134,11 @@ jobs:
           {
             echo "## Release Summary"
             echo ""
+            echo "- ROM Type: \`${{ inputs.rom_type }}\`"
+            echo "- Output Mode: \`${{ inputs.output_mode }}\`"
             echo "- Device: \`${{ inputs.device }}\` (\`${{ inputs.codename }}\`)"
             echo "- Version: \`${{ inputs.version }}\`"
-            echo "- Region: \`${{ inputs.region }}\`"
-            echo "- File: \`${{ steps.pipeline.outputs.zip_name }}\`"
-            echo "- ZSTD level: \`${{ inputs.zst_level }}\` / ZIP level: \`${{ inputs.zip_level }}\`"
-            echo "- Slots: both (_a and _b)"
+            echo "- File: \`${{ steps.pipeline.outputs.output_name }}\`"
             echo "- SHA-256: \`${{ steps.pipeline.outputs.sha256 }}\`"
             echo "- Download: ${{ steps.pipeline.outputs.download_url }}"
           } >> "$GITHUB_STEP_SUMMARY"

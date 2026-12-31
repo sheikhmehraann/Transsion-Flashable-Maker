@@ -5,7 +5,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -15,6 +15,8 @@ const CHUNK_SIZE: u64 = 4 * 1024 * 1024;
 const STREAM_BUF: usize = 4 * 1024 * 1024;
 const MAX_CHUNK_RETRIES: usize = 5;
 const MAX_HEDGES: u8 = 2;
+const RANGE_COALESCE_GAP: u64 = 512 * 1024;
+const RANGE_MAX_SPAN: u64 = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct DownloadTarget {
@@ -44,13 +46,13 @@ pub struct DownloadReport {
     pub elapsed_secs: f64,
 }
 
-#[derive(Debug, Default)]
-struct ProbeInfo {
-    final_url: String,
-    total_size: Option<u64>,
-    accept_ranges: bool,
-    cd_filename: Option<String>,
-    content_type: Option<String>,
+#[derive(Debug, Clone, Default)]
+pub struct ProbeInfo {
+    pub final_url: String,
+    pub total_size: Option<u64>,
+    pub accept_ranges: bool,
+    pub cd_filename: Option<String>,
+    pub content_type: Option<String>,
 }
 
 pub fn build_agent(connect_secs: u64, read_secs: u64) -> ureq::Agent {
@@ -92,7 +94,7 @@ pub fn sanitize_filename(raw: &str) -> String {
     }
     let trimmed = clean.trim().trim_matches('.');
     if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
-        "firmware.zip".to_string()
+        "ota.zip".to_string()
     } else {
         trimmed.to_string()
     }
@@ -145,7 +147,7 @@ pub fn filename_from_url(raw_url: &str) -> Option<String> {
     let seg = parsed.path_segments()?.rfind(|s| !s.is_empty())?;
     let decoded = percent_decode(seg);
     let clean = sanitize_filename(&decoded);
-    if clean == "firmware.zip" || clean == "download" {
+    if clean == "ota.zip" || clean == "download" {
         None
     } else {
         Some(clean)
@@ -162,7 +164,7 @@ fn parse_content_range_total(header: &str) -> Option<u64> {
     }
 }
 
-fn probe_target(agent: &ureq::Agent, target: &DownloadTarget) -> ProbeInfo {
+pub fn probe_target(agent: &ureq::Agent, target: &DownloadTarget) -> ProbeInfo {
     let mut info = ProbeInfo {
         final_url: target.url.clone(),
         ..Default::default()
@@ -213,6 +215,189 @@ fn probe_target(agent: &ureq::Agent, target: &DownloadTarget) -> ProbeInfo {
     }
 
     info
+}
+
+pub fn probe_url(target: &DownloadTarget) -> ProbeInfo {
+    let agent = build_agent(15, 30);
+    probe_target(&agent, target)
+}
+
+pub fn fetch_range_vec(target: &DownloadTarget, start: u64, len: usize) -> Result<Vec<u8>> {
+    let agent = build_agent(15, 30);
+    fetch_range_with_agent(&agent, target, start, len)
+}
+
+fn fetch_range_with_agent(
+    agent: &ureq::Agent,
+    target: &DownloadTarget,
+    start: u64,
+    len: usize,
+) -> Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
+    }
+    let end = start + len as u64 - 1;
+    let range_hdr = format!("bytes={}-{}", start, end);
+    let mut cur_agent = agent.clone();
+    let mut last_err = anyhow!("range fetch failed");
+    for attempt in 0..MAX_CHUNK_RETRIES {
+        match apply_headers(cur_agent.get(&target.url), target)
+            .set("Range", &range_hdr)
+            .call()
+        {
+            Ok(resp) if resp.status() == 206 || (resp.status() == 200 && start == 0) => {
+                let mut buf = vec![0u8; len];
+                let mut reader = resp.into_reader();
+                let mut read_total = 0usize;
+                let mut read_err = None;
+                while read_total < len {
+                    match reader.read(&mut buf[read_total..len]) {
+                        Ok(0) => {
+                            read_err = Some(anyhow!("short read ({}/{})", read_total, len));
+                            break;
+                        }
+                        Ok(n) => read_total += n,
+                        Err(e) => {
+                            read_err = Some(e.into());
+                            break;
+                        }
+                    }
+                }
+                if let Some(e) = read_err {
+                    last_err = e;
+                } else {
+                    return Ok(buf);
+                }
+            }
+            Ok(resp) => {
+                last_err = anyhow!("unexpected status {} for {}", resp.status(), range_hdr);
+            }
+            Err(e) => {
+                last_err = e.into();
+            }
+        }
+        cur_agent = build_agent(15, 30);
+        thread::sleep(Duration::from_millis(120 * (attempt as u64 + 1)));
+    }
+    Err(last_err)
+}
+
+pub fn coalesce_spans(spans: &[(u64, u64)]) -> Vec<(u64, u64)> {
+    let mut non_empty: Vec<(u64, u64)> = spans
+        .iter()
+        .copied()
+        .filter(|(_, l)| *l > 0)
+        .map(|(s, l)| (s, s.saturating_add(l)))
+        .collect();
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+    non_empty.sort_unstable();
+
+    let mut merged: Vec<(u64, u64)> = Vec::new();
+    let (mut cur_s, mut cur_e) = non_empty[0];
+    for (s, e) in non_empty.into_iter().skip(1) {
+        if s <= cur_e.saturating_add(RANGE_COALESCE_GAP) && e.saturating_sub(cur_s) <= RANGE_MAX_SPAN
+        {
+            cur_e = cur_e.max(e);
+        } else {
+            merged.push((cur_s, cur_e - cur_s));
+            cur_s = s;
+            cur_e = e;
+        }
+    }
+    merged.push((cur_s, cur_e - cur_s));
+
+    let mut split = Vec::with_capacity(merged.len());
+    for (s, len) in merged {
+        let mut off = 0u64;
+        while off < len {
+            let step = (len - off).min(CHUNK_SIZE);
+            split.push((s + off, step));
+            off += step;
+        }
+    }
+    split
+}
+
+pub fn fetch_ranges_into_file(
+    target: &DownloadTarget,
+    spans: &[(u64, u64)],
+    out_file: &File,
+    base_subtract: u64,
+    connections: usize,
+) -> Result<u64> {
+    let chunks = coalesce_spans(spans);
+    if chunks.is_empty() {
+        return Ok(0);
+    }
+
+    let total_bytes: u64 = chunks.iter().map(|(_, l)| *l).sum();
+    let workers = connections.clamp(1, 64).min(chunks.len());
+    let next_idx = AtomicUsize::new(0);
+    let aborted = AtomicBool::new(false);
+    let t0 = Instant::now();
+
+    thread::scope(|scope| -> Result<()> {
+        let mut handles = Vec::with_capacity(workers);
+        for _ in 0..workers {
+            let next_ref = &next_idx;
+            let abort_ref = &aborted;
+            let chunks_ref = &chunks;
+            handles.push(scope.spawn(move || -> Result<()> {
+                let agent = build_agent(15, 30);
+                while !abort_ref.load(Ordering::Relaxed) {
+                    let idx = next_ref.fetch_add(1, Ordering::Relaxed);
+                    if idx >= chunks_ref.len() {
+                        break;
+                    }
+                    let (remote_off, len) = chunks_ref[idx];
+                    let file_off = remote_off.checked_sub(base_subtract).ok_or_else(|| {
+                        anyhow!(
+                            "range offset {} precedes base {}",
+                            remote_off,
+                            base_subtract
+                        )
+                    })?;
+                    let data = match fetch_range_with_agent(&agent, target, remote_off, len as usize) {
+                        Ok(d) => d,
+                        Err(e) => {
+                            abort_ref.store(true, Ordering::Relaxed);
+                            return Err(e);
+                        }
+                    };
+                    write_all_at(out_file, file_off, &data)?;
+                }
+                Ok(())
+            }));
+        }
+
+        let mut first_err: Option<anyhow::Error> = None;
+        for h in handles {
+            match h.join() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) if first_err.is_none() => first_err = Some(e),
+                Err(_) if first_err.is_none() => first_err = Some(anyhow!("range worker panicked")),
+                _ => {}
+            }
+        }
+        if let Some(err) = first_err {
+            return Err(err);
+        }
+        Ok(())
+    })?;
+
+    out_file.sync_all()?;
+    let elapsed = t0.elapsed().as_secs_f64().max(0.001);
+    let mb = total_bytes as f64 / (1024.0 * 1024.0);
+    println!(
+        "[download] Fetched {:.2} MiB across {} range chunk(s) in {:.2}s ({:.1} MiB/s)",
+        mb,
+        chunks.len(),
+        elapsed,
+        mb / elapsed
+    );
+    Ok(total_bytes)
 }
 
 #[cfg(unix)]
@@ -364,19 +549,13 @@ fn run_range_worker(
         let max_attempts = if is_hedge { 1 } else { MAX_CHUNK_RETRIES };
 
         for attempt in 0..max_attempts {
-            if tracker.aborted.load(Ordering::Relaxed) || tracker.done[idx].load(Ordering::Acquire) {
+            if tracker.aborted.load(Ordering::Relaxed) || tracker.done[idx].load(Ordering::Acquire)
+            {
                 chunk_ok = true;
                 break;
             }
 
-            match fetch_chunk_into(
-                &agent,
-                target,
-                start,
-                end,
-                &mut buf,
-                &tracker.done[idx],
-            ) {
+            match fetch_chunk_into(&agent, target, start, end, &mut buf, &tracker.done[idx]) {
                 Ok(true) => {
                     if !tracker.done[idx].swap(true, Ordering::AcqRel) {
                         write_all_at(file, start, &buf[..expected])?;
@@ -545,15 +724,31 @@ fn download_single_stream(
 }
 
 pub fn compute_sha256(path: &Path) -> Result<String> {
-    let mut reader = BufReader::with_capacity(STREAM_BUF, File::open(path)?);
+    let len = path.metadata()?.len();
+    compute_sha256_prefix(path, len)
+}
+
+pub fn compute_sha256_prefix(path: &Path, limit: u64) -> Result<String> {
+    let f = File::open(path)?;
+    let mut reader = BufReader::with_capacity(STREAM_BUF, f.take(limit));
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; STREAM_BUF];
+    let mut total = 0u64;
     loop {
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
         }
         hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total < limit {
+        bail!(
+            "file {} shorter than expected {} bytes (got {})",
+            path.display(),
+            limit,
+            total
+        );
     }
     let d = hasher.finalize();
     let mut s = String::with_capacity(64);
@@ -570,7 +765,10 @@ pub fn download_to_path(
     connections: usize,
     with_sha256: bool,
 ) -> Result<DownloadReport> {
-    let parent = out_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let parent = out_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
     let name = out_path
         .file_name()
         .and_then(|s| s.to_str())
@@ -601,7 +799,7 @@ pub fn download_to_dir(
         .or_else(|| probe.cd_filename.take())
         .or_else(|| target.filename.clone().map(|f| sanitize_filename(&f)))
         .or_else(|| filename_from_url(&effective_target.url))
-        .unwrap_or_else(|| "archive.zip".to_string());
+        .unwrap_or_else(|| "ota.zip".to_string());
 
     let out_path = out_dir.join(&filename);
     let tmp_path = out_dir.join(format!(".{}.part", filename));
@@ -613,7 +811,7 @@ pub fn download_to_dir(
     let bytes = match probe.total_size {
         Some(total) if probe.accept_ranges && total >= MIN_PARALLEL_SIZE && connections > 1 => {
             println!(
-                "[download] {} ({:.2} MiB, {} connections, 2 MiB hedged chunks)...",
+                "[download] {} ({:.2} MiB, {} connections, 4 MiB hedged chunks)...",
                 filename,
                 total as f64 / (1024.0 * 1024.0),
                 connections
@@ -694,6 +892,17 @@ mod tests {
     }
 
     #[test]
+    fn coalesces_nearby_and_splits_large_ranges() {
+        let big_len = 2 * CHUNK_SIZE + 500_000;
+        let spans = vec![(0, 1000), (2000, 1000), (20_000_000, big_len)];
+        let chunks = coalesce_spans(&spans);
+        assert_eq!(chunks[0], (0, 3000));
+        assert_eq!(chunks[1], (20_000_000, CHUNK_SIZE));
+        assert_eq!(chunks[2], (20_000_000 + CHUNK_SIZE, CHUNK_SIZE));
+        assert_eq!(chunks[3], (20_000_000 + 2 * CHUNK_SIZE, 500_000));
+    }
+
+    #[test]
     fn downloads_via_parallel_ranges() {
         let payload: Vec<u8> = (0..(5 * 1024 * 1024 + 123))
             .map(|i| (i % 251) as u8)
@@ -722,7 +931,8 @@ mod tests {
                             let mut range_hdr = None;
                             loop {
                                 let mut line = String::new();
-                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                                if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n"
+                                {
                                     break;
                                 }
                                 if let Some(v) = line.strip_prefix("Range:") {
@@ -736,14 +946,24 @@ mod tests {
                                     total
                                 );
                                 let _ = stream.write_all(hdr.as_bytes());
-                            } else if let Some(rh) = range_hdr.and_then(|s| s.strip_prefix("bytes=").map(String::from)) {
+                            } else if let Some(rh) =
+                                range_hdr.and_then(|s| s.strip_prefix("bytes=").map(String::from))
+                            {
                                 let mut parts = rh.split('-');
                                 let s: usize = parts.next().unwrap_or("0").parse().unwrap_or(0);
-                                let e: usize = parts.next().unwrap_or("").parse().unwrap_or(total - 1).min(total - 1);
+                                let e: usize = parts
+                                    .next()
+                                    .unwrap_or("")
+                                    .parse()
+                                    .unwrap_or(total - 1)
+                                    .min(total - 1);
                                 let slice = &d[s..=e];
                                 let hdr = format!(
                                     "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
-                                    slice.len(), s, e, total
+                                    slice.len(),
+                                    s,
+                                    e,
+                                    total
                                 );
                                 let _ = stream.write_all(hdr.as_bytes());
                                 let _ = stream.write_all(slice);

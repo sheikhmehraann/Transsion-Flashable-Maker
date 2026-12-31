@@ -1,22 +1,44 @@
+mod bsdiff;
 mod download;
 mod extract;
 mod gofile_api;
 mod hosts;
 mod http;
-mod inspect;
 mod lp;
 mod merge;
 mod naming;
 mod pack;
+mod patch;
+mod payload;
+mod remote_zip;
 mod sparse;
 
-use anyhow::Result;
-use clap::{Parser, Subcommand};
-use std::fs;
+use anyhow::{Context, Result, bail};
+use clap::{Parser, Subcommand, ValueEnum};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::PathBuf;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum RomType {
+    Auto,
+    Ota,
+    Incremental,
+    Transsion,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputMode {
+    Flashable,
+    SystemGofile,
+}
+
 #[derive(Parser)]
-#[command(name = "transsion-maker", version, about = "Transsion stock ROM to recovery flashable ZIP builder")]
+#[command(
+    name = "transsion-maker",
+    version,
+    about = "Transsion OTA / Incremental OTA / Stock Firmware anti-crack patcher and flashable builder"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Commands,
@@ -48,10 +70,10 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         cleanup_source: bool,
     },
-    Inspect {
-        extracted_dir: PathBuf,
+    PatchSystem {
+        system_img: PathBuf,
         #[arg(long)]
-        report: Option<PathBuf>,
+        output: Option<PathBuf>,
     },
     Build {
         #[arg(long)]
@@ -94,14 +116,20 @@ enum Commands {
         #[arg(long)]
         url: String,
         #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long, value_enum, default_value_t = RomType::Auto)]
+        rom_type: RomType,
+        #[arg(long, value_enum, default_value_t = OutputMode::Flashable)]
+        output_mode: OutputMode,
+        #[arg(long)]
         work_dir: PathBuf,
         #[arg(long)]
         output_dir: PathBuf,
-        #[arg(long)]
+        #[arg(long, default_value = "Infinix GT 20 Pro")]
         device: String,
-        #[arg(long)]
+        #[arg(long, default_value = "X6871")]
         codename: String,
-        #[arg(long)]
+        #[arg(long, default_value = "1.0")]
         version: String,
         #[arg(long, default_value = "")]
         region: String,
@@ -117,6 +145,8 @@ enum Commands {
         connections: usize,
         #[arg(long)]
         assets_dir: Option<PathBuf>,
+        #[arg(long, default_value_t = false)]
+        skip_patch: bool,
         #[arg(long, default_value_t = true)]
         upload: bool,
         #[arg(long, env = "GOFILE_TOKEN")]
@@ -140,6 +170,101 @@ fn default_assets_dir() -> PathBuf {
         }
     }
     PathBuf::from("assets")
+}
+
+fn write_gh_output(key: &str, value: &str) {
+    if let Ok(gh_out) = std::env::var("GITHUB_OUTPUT")
+        && let Ok(mut f) = OpenOptions::new().create(true).append(true).open(gh_out)
+    {
+        let _ = writeln!(f, "{}={}", key, value);
+    }
+}
+
+fn sanitize_token(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .collect::<String>()
+        .trim_matches('-')
+        .to_string()
+}
+
+fn stage_ota_partitions(
+    ota: &payload::OpenedOta,
+    staged: &PathBuf,
+    base_url: Option<&str>,
+    work_dir: &PathBuf,
+    connections: usize,
+    system_only: bool,
+) -> Result<()> {
+    let selected: Vec<String> = if system_only {
+        vec!["system".to_string()]
+    } else {
+        ota.manifest
+            .partitions
+            .iter()
+            .filter(|p| !p.operations.is_empty())
+            .map(|p| p.name.clone())
+            .collect()
+    };
+    if selected.is_empty() {
+        bail!("OTA payload contains no partition updates");
+    }
+    payload::extract_ota_waves(
+        ota,
+        &selected,
+        staged,
+        base_url,
+        None,
+        work_dir,
+        connections,
+        |_| Ok(()),
+    )?;
+    Ok(())
+}
+
+fn stage_transsion_archive(
+    archive: &PathBuf,
+    extracted: &PathBuf,
+    staged: &PathBuf,
+    region: &str,
+    system_only: bool,
+) -> Result<()> {
+    extract::extract_archive(archive, extracted)?;
+    let _ = fs::remove_file(archive);
+
+    if system_only {
+        let layout = merge::discover_rom_layout(extracted)?;
+        let base_super = layout.base_dir.join("super.img");
+        if !base_super.is_file() {
+            bail!(
+                "super.img not found in Transsion firmware root ({})",
+                layout.base_dir.display()
+            );
+        }
+        fs::create_dir_all(staged)?;
+        let parts = lp::unpack_super(&base_super, staged, true)?;
+        let mut has_system = false;
+        for (name, path, _) in parts {
+            if name == "system" {
+                has_system = true;
+            } else {
+                let _ = fs::remove_file(path);
+            }
+        }
+        if !has_system {
+            bail!("system partition not found inside {}", base_super.display());
+        }
+    } else {
+        merge::merge_stock_rom(extracted, staged, region, true)?;
+    }
+    let _ = fs::remove_dir_all(extracted);
+    Ok(())
 }
 
 fn main() -> Result<()> {
@@ -169,14 +294,8 @@ fn main() -> Result<()> {
             merge::merge_stock_rom(&extracted_dir, &stage_dir, &region, cleanup_source)?;
             Ok(())
         }
-        Commands::Inspect {
-            extracted_dir,
-            report,
-        } => {
-            let md = inspect::inspect_rom_tree(&extracted_dir, report.as_deref())?;
-            if report.is_none() {
-                print!("{}", md);
-            }
+        Commands::PatchSystem { system_img, output } => {
+            patch::patch_system_image(&system_img, output.as_deref())?;
             Ok(())
         }
         Commands::Build {
@@ -228,6 +347,9 @@ fn main() -> Result<()> {
         }
         Commands::Pipeline {
             url,
+            base_url,
+            rom_type,
+            output_mode,
             work_dir,
             output_dir,
             device,
@@ -240,6 +362,7 @@ fn main() -> Result<()> {
             vbmeta,
             connections,
             assets_dir,
+            skip_patch,
             upload,
             token,
             folder_id,
@@ -248,53 +371,135 @@ fn main() -> Result<()> {
             fs::create_dir_all(&work_dir)?;
             fs::create_dir_all(&output_dir)?;
 
-            let archive = work_dir.join("stock.archive");
-            let extracted = work_dir.join("extracted");
             let staged = work_dir.join("staged");
+            let extracted = work_dir.join("extracted");
+            let system_only = output_mode == OutputMode::SystemGofile;
+            let base_opt = base_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
 
-            download::download_url(&url, &archive, connections)?;
-            extract::extract_archive(&archive, &extracted)?;
-            let _ = fs::remove_file(&archive);
-
-            merge::merge_stock_rom(&extracted, &staged, &region, true)?;
-            let _ = fs::remove_dir_all(&extracted);
-
-            let cfg = pack::PackConfig {
-                stage_dir: staged.clone(),
-                output: Some(output_dir),
-                device,
-                codename,
-                version,
-                maintainer,
-                zst_level: zst_level.clamp(0, 22),
-                zip_level: zip_level.min(9),
-                vbmeta,
-                assets_dir: assets_dir.unwrap_or_else(default_assets_dir),
+            let effective_type = match rom_type {
+                RomType::Auto => {
+                    if base_opt.is_some() {
+                        RomType::Incremental
+                    } else {
+                        RomType::Auto
+                    }
+                }
+                other => other,
             };
-            let built = pack::build_flashable(&cfg)?;
-            let _ = fs::remove_dir_all(&staged);
 
-            if let Ok(gh_out) = std::env::var("GITHUB_OUTPUT")
-                && let Ok(mut f) = fs::OpenOptions::new().append(true).open(gh_out)
-            {
-                use std::io::Write;
-                let _ = writeln!(f, "zip_path={}", built.display());
-                let _ = writeln!(
-                    f,
-                    "zip_name={}",
-                    built.file_name().unwrap_or_default().to_string_lossy()
-                );
+            match effective_type {
+                RomType::Incremental => {
+                    let base = base_opt.context("--base-url is required for incremental OTA")?;
+                    let ota = payload::OpenedOta::open(&url, &work_dir, connections)?;
+                    stage_ota_partitions(&ota, &staged, Some(base), &work_dir, connections, system_only)?;
+                }
+                RomType::Ota => {
+                    let ota = payload::OpenedOta::open(&url, &work_dir, connections)?;
+                    stage_ota_partitions(&ota, &staged, None, &work_dir, connections, system_only)?;
+                }
+                RomType::Transsion => {
+                    let archive = work_dir.join("stock.archive");
+                    download::download_url(&url, &archive, connections)?;
+                    stage_transsion_archive(&archive, &extracted, &staged, &region, system_only)?;
+                }
+                RomType::Auto => {
+                    if let Some(ota) = payload::OpenedOta::try_open_remote(&url)? {
+                        println!("[pipeline] Detected remote OTA payload.bin");
+                        stage_ota_partitions(&ota, &staged, None, &work_dir, connections, system_only)?;
+                    } else {
+                        let archive = work_dir.join("stock.archive");
+                        download::download_url(&url, &archive, connections)?;
+                        if let Ok(ota) = payload::OpenedOta::open_local(&archive, true) {
+                            println!("[pipeline] Detected local OTA payload.bin");
+                            stage_ota_partitions(&ota, &staged, None, &work_dir, connections, system_only)?;
+                        } else {
+                            println!("[pipeline] Detected Transsion firmware archive");
+                            stage_transsion_archive(&archive, &extracted, &staged, &region, system_only)?;
+                        }
+                    }
+                }
             }
 
+            let sys_img = staged.join("system.img");
+            if !skip_patch {
+                if !sys_img.is_file() {
+                    bail!("system.img missing in staged directory: {}", sys_img.display());
+                }
+                patch::patch_system_image(&sys_img, None)?;
+            }
+
+            let artifact_path = match output_mode {
+                OutputMode::SystemGofile => {
+                    if !sys_img.is_file() {
+                        bail!("system.img missing in staged directory: {}", sys_img.display());
+                    }
+                    let out_name = format!(
+                        "{}-{}-system.img",
+                        sanitize_token(&codename),
+                        sanitize_token(&version)
+                    );
+                    let dst = output_dir.join(out_name);
+                    if fs::rename(&sys_img, &dst).is_err() {
+                        fs::copy(&sys_img, &dst)?;
+                    }
+                    let _ = fs::remove_dir_all(&staged);
+                    dst
+                }
+                OutputMode::Flashable => {
+                    let cfg = pack::PackConfig {
+                        stage_dir: staged.clone(),
+                        output: Some(output_dir),
+                        device,
+                        codename,
+                        version,
+                        maintainer,
+                        zst_level: zst_level.clamp(0, 22),
+                        zip_level: zip_level.min(9),
+                        vbmeta,
+                        assets_dir: assets_dir.unwrap_or_else(default_assets_dir),
+                    };
+                    let built = pack::build_flashable(&cfg)?;
+                    let _ = fs::remove_dir_all(&staged);
+                    built
+                }
+            };
+
+            let sha256 = http::compute_sha256(&artifact_path)?;
+            let name = artifact_path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .to_string();
+
+            write_gh_output("output_path", &artifact_path.display().to_string());
+            write_gh_output("output_name", &name);
+            write_gh_output("zip_path", &artifact_path.display().to_string());
+            write_gh_output("zip_name", &name);
+            write_gh_output("sha256", &sha256);
+
             if upload {
-                let res =
-                    gofile_api::upload_file(&built, token.as_deref(), folder_id.as_deref(), &zone)?;
+                let res = gofile_api::upload_file(
+                    &artifact_path,
+                    token.as_deref(),
+                    folder_id.as_deref(),
+                    &zone,
+                )?;
+                write_gh_output("download_url", &res.download_page);
                 println!(
                     "[pipeline] Published {} -> {} ({}, sha256: {})",
-                    built.display(),
+                    artifact_path.display(),
                     res.download_page,
                     res.server,
                     res.sha256
+                );
+            } else {
+                println!(
+                    "[pipeline] Built {} (sha256: {})",
+                    artifact_path.display(),
+                    sha256
                 );
             }
             Ok(())

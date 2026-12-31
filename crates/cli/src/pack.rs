@@ -413,7 +413,7 @@ pub fn build_flashable(cfg: &PackConfig) -> Result<PathBuf> {
     script.push_str("ui_print \"========================================\"\n");
     script.push_str(&format!(
         "ui_print \"{}\"\n",
-        center_line("ROM Flashing Completed", 40)
+        center_line("Flashing Completed", 40)
     ));
     script.push_str("ui_print \"========================================\"\n");
 
@@ -592,7 +592,7 @@ mod tests {
             .unwrap();
         assert!(script.contains("Flashing Script By Mehraan"));
         assert!(script.contains("Flashing Images on The Device"));
-        assert!(script.contains("ROM Flashing Completed"));
+        assert!(script.contains("Flashing Completed"));
         assert!(script.contains("Active Slot : ${SLOT_NAME}"));
         let p_boot = script.find("Flashing boot to both slots...").unwrap();
         let p_lk = script.find("Flashing lk to both slots...").unwrap();

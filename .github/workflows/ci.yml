@@ -47,13 +47,13 @@ jobs:
           print("Repository hygiene verified.")
           PY
 
-      - name: Install QEMU and Zig cross-compiler
+      - name: Install QEMU, filesystem tools, and Zig cross-compiler
         run: |
           set -euo pipefail
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update -qq
-          sudo apt-get install -y -qq --no-install-recommends qemu-user || \
-            sudo apt-get install -y -qq --no-install-recommends qemu-user-static
+          sudo apt-get install -y -qq --no-install-recommends qemu-user erofs-utils e2fsprogs || \
+            sudo apt-get install -y -qq --no-install-recommends qemu-user-static erofs-utils e2fsprogs
           python3 -m pip install --quiet --break-system-packages ziglang
 
           sudo tee /usr/local/bin/zig-cc-x64 >/dev/null <<'EOF'
@@ -176,10 +176,6 @@ jobs:
           (base / "logo.bin").write_bytes(b"\x88\x16\x88\x58" + b"\x33" * 4092)
           (base / "userdata.img").write_bytes(b"\x99" * 4096)
           PY
-
-          ./bin/transsion-maker inspect "$WORK/stock" --report "$WORK/report.md"
-          grep -q "SKIP_STUB_KEEP_BASE" "$WORK/report.md"
-          grep -q "OVERRIDE_BASE" "$WORK/report.md"
 
           ./bin/transsion-maker merge "$WORK/stock" "$WORK/staged" --region IN
 
@@ -376,6 +372,26 @@ jobs:
           PY
 
           ./bin/transsion-maker probe-gofile auto 3
+
+      - name: E2E patch-system verification (EROFS and EXT4)
+        run: |
+          set -euo pipefail
+          PWORK="/tmp/tfm_patch_e2e"
+          rm -rf "$PWORK"
+          mkdir -p "$PWORK/erofs_src/system/etc/init/hw" "$PWORK/ext4_src/system/system/etc/init/hw"
+          printf 'on init\n    setprop ro.vendor.tran.anti.crack.p7.support=1\n' > "$PWORK/erofs_src/system/etc/init/hw/init.rc"
+          printf 'on init\n    setprop ro.vendor.tran.anti.crack.p7.support=1\n' > "$PWORK/ext4_src/system/system/etc/init/hw/init.rc"
+
+          mkfs.erofs -zlz4hc "$PWORK/system_erofs.img" "$PWORK/erofs_src"
+          ./bin/transsion-maker patch-system "$PWORK/system_erofs.img" --output "$PWORK/system_erofs_patched.img"
+          fsck.erofs --extract="$PWORK/erofs_verify" "$PWORK/system_erofs_patched.img"
+          grep -q "ro.vendor.tran.anti.crack.p7.support=0" "$PWORK/erofs_verify/system/etc/init/hw/init.rc"
+          ! grep -q "ro.vendor.tran.anti.crack.p7.support=1" "$PWORK/erofs_verify/system/etc/init/hw/init.rc"
+
+          mke2fs -t ext4 -d "$PWORK/ext4_src" -m 0 -b 4096 "$PWORK/system_ext4.img" 16M
+          ./bin/transsion-maker patch-system "$PWORK/system_ext4.img" --output "$PWORK/system_ext4_patched.img"
+          debugfs -R "cat /system/system/etc/init/hw/init.rc" "$PWORK/system_ext4_patched.img" | grep -q "ro.vendor.tran.anti.crack.p7.support=0"
+          echo "EROFS and EXT4 patch-system E2E verified."
 
       - name: Commit compiled static binaries
         if: github.event_name == 'push' || inputs.commit_binaries == true
